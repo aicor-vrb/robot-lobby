@@ -47,6 +47,7 @@ export function loadPython(onProgress) {
       robots: () => (world ? world.goals.list() : []),
       pose: (name) => (world ? context(world.app, world.goals).thing(name)?.pose ?? null : null),
       time: () => world?.app.data?.time ?? 0,
+      networked: () => !!world?.app.net,
       body: (name) => bodyState(name),
       upright: (name) => {
         const r = robotOf(name);

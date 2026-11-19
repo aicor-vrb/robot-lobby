@@ -95,7 +95,7 @@ def _py(v):
   return None if v is None or v is jsnull else v.to_py() if hasattr(v, 'to_py') else v
 
 
-__all__ = ['GoTo', 'Move', 'Approach', 'Follow', 'Stop', 'Wait', 'robots', 'pose', 'time', 'distance',
+__all__ = ['GoTo', 'Move', 'Approach', 'Follow', 'Stop', 'Wait', 'robots', 'pose', 'time', 'networked', 'distance',
            'body', 'upright', 'set_goal', 'stop', 'use_skill', 'reset_world', 'reset', 'Spawn', 'place', 'set_policy', 'policy',
            'active_skill', 'place_body', 'spawn', 'models', 'remove', 'clear_world', 'pause', 'physics',
            'set_controller', 'controllers', 'inspect', 'ik_chains', 'ik_target', 'set_ik_target', 'set_gripper',
@@ -206,6 +206,13 @@ def distance(a, b):
 
 def time():
   return lobby_js.time()
+
+
+def networked():
+  """Whether the world is a server's (shared): its physics there, its state
+  here some way behind (physics()['stateHz'] states a second, and the
+  network), commands there some way later."""
+  return bool(lobby_js.networked())
 
 
 def body(name):
@@ -371,7 +378,8 @@ def physics(**changes):
   """The Physics panel's options, changed by `changes` if any (gravity=[x, y, z]
   m/s^2, wind=[x, y, z], timestep (s), speed (simulated s per wall s; 0: as
   fast as it goes), integrator ('Euler', 'RK4', 'implicit',
-  'implicitfast'), density, viscosity, noslip_iterations…; a new timestep
+  'implicitfast'), density, viscosity, noslip_iterations…, stateHz (a server's world: the
+  states it sends each page a second, 1-120, for everyone); a new timestep
   or integrator rebuilds the world). Returns them."""
   out = lobby_js.physics(changes)
   return out.to_py() if hasattr(out, 'to_py') else out

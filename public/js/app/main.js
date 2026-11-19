@@ -3553,7 +3553,7 @@ try {
     }
   };
   const PHYSICS_KEYS = ['gravity', 'wind', 'magnetic', 'density', 'viscosity', 'impratio', 'cone', 'noslip_iterations', 'noslip_tolerance',
-    'integrator', 'solver', 'iterations', 'tolerance', 'timestep', 'speed', 'sleep'];
+    'integrator', 'solver', 'iterations', 'tolerance', 'timestep', 'speed', 'sleep', 'stateHz'];  // (stateHz: the server's)
   window.lobby = {
     assets: () => assets,
     robots: () => robots,

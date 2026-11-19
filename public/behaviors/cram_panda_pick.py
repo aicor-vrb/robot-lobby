@@ -11,7 +11,12 @@
 # (lobby_cram.act); CRAM plans and runs the action in its own kinematic
 # simulation and gives back the Panda's actuator targets every 0.05 s, which
 # the tree plays back here (the IK off), in physics, ramping the targets
-# from tick to tick (lobby.set_actuators(..., ramp)). Where the gripper opens
+# from tick to tick (lobby.set_actuators(..., ramp)): over a tick and a
+# half, as the ticks come (a server's world: as its states come, 30 a
+# second, each some 0.1 s of simulated time and more at a higher speed),
+# so the arm doesn't stop between them. A server's state is late here and
+# a command late there (lobby.networked()): the arm is then measured against
+# where CRAM had it that much earlier. Where the gripper opens
 # or closes, the playback waits for the arm to have got where CRAM has it,
 # and then for the fingers to stop; anywhere else for an arm far behind.
 # While it plays it watches the cube: moved before the fingers close, or
@@ -41,10 +46,12 @@ TICK = 0.1                   # s (simulated): how often the Behavior panel ticks
 LAG = 0.05                   # rad: the playback waits whenever the arm is this far behind CRAM's
 GRIP = 0.3                   # s (simulated): after the gripper moved, the playback waits at least this long,
 FINGERS_STILL = 0.0003       # m: and until its fingers move less than this in a tick (the Panda's close slowly)
+NET = 0.03                   # s (wall): about how late a server's state arrives here, and a command there (networked)
 SETTLE = 10                  # steps after the last for the arm to get there
 TRIES = 3                    # picks, and picks-and-places, at most
 NOSLIP = 10                  # the noslip post-pass's iterations (a held cube slips less)
 CONE = "pyramidal"           # the friction cone
+SYNC = 60                    # a server's world: its states a second (World panel's Sync rate; fresher, the arm's lag judged better)
 plan = {}                    # the arm's and the cube's names
 
 
@@ -67,14 +74,16 @@ def joints():
 
 
 class Ready(py_trees.behaviour.Behaviour):
-    """Notes the Panda and the cube, sets noslip and the cone, and switches the
-    Panda's IK off (its joints are CRAM's)."""
+    """Notes the Panda and the cube, sets noslip and the cone (a server's world:
+    the sync rate too, for everyone there), and switches the Panda's IK off
+    (its joints are CRAM's)."""
 
     def update(self):
         plan["arm"], plan["cube"] = spawn.names
         ph = lobby.physics()
-        if ph.get("noslip_iterations") != NOSLIP or ph.get("cone") != CONE:
-            lobby.physics(noslip_iterations=NOSLIP, cone=CONE)
+        want = dict(noslip_iterations=NOSLIP, cone=CONE, **({"stateHz": SYNC} if lobby.networked() else {}))
+        if any(ph.get(k) != v for k, v in want.items()):
+            lobby.physics(**want)
         if lobby.controllers(plan["arm"])["ik"]:
             lobby.set_controller(plan["arm"], "ik", False)
             self.feedback_message = "IK off…"
@@ -127,21 +136,34 @@ class Act(py_trees.behaviour.Behaviour):
             if not (r.get("ok") and v.get("ok")):
                 return self.fail("CRAM: " + str(v.get("error") or r.get("error")).splitlines()[0][:150])
             self.traj, self.k, self.t, self.since, self.hold, self.fingers = v, 0.0, lobby.time(), lobby.time(), 0.0, None
+            self.prev, self.iv = lobby.time(), TICK
             note = " (CRAM's world built anew: the lobby's Panda does not hold the cube)" if v["rebuilt"] else ""
             print(f'{self.action}: {len(v["ctrl"])} steps, planned in {v["secs"]} s{note}')
         t, now = self.traj, lobby.time()
         ctrl, n = t["ctrl"], len(t["ctrl"])
         k = min(int(self.k), n - 1)
         step, done = ctrl[k], int(self.k) >= n + SETTLE  # (the last step's targets held a while for the arm)
+        # the ticks' interval (s simulated; its recent longest): the ramps last
+        # a half more, till the next tick's command is there
+        self.iv, self.prev = max(TICK, min(now - self.prev, 1.0), 0.9 * self.iv), now
+        ramp, late = 1.5 * self.iv, 0.0
+        if lobby.networked():  # how much earlier the arm we see had its commands (s simulated)
+            ph = lobby.physics()
+            late = ph["speed"] * (1 / ph.get("stateHz", 30) + 2 * NET) if ph.get("speed") else 2 * self.iv
+        behind = round(late / t["dt"])  # (steps)
 
-        def send(i):  # the targets of step i, reached by the next tick (smoothly: ramped)
-            lobby.set_actuators(plan["arm"], dict(zip(t["actuators"], ctrl[i])), ramp=TICK)
+        def send(i):  # the targets of step i, reached by the next tick's command (smoothly: ramped)
+            lobby.set_actuators(plan["arm"], dict(zip(t["actuators"], ctrl[i])), ramp=ramp)
+
+        def off(u):  # how far the arm is from step u's joint targets (rad)
+            return max(abs(q[j] - v / s) for (j, s), v in zip(t["joints"], u) if s == 1.0 and j in q)
         # the next step: once the time for it has come and the arm is not far
         # behind; where the gripper changes, once the arm has got where CRAM has it
         gate = 0 < k < n - 1 and abs(ctrl[k + 1][-1] - step[-1]) > 1
         if now - self.since < WAIT:
             q = joints()
-            gap = max(abs(q[j] - u / s) for (j, s), u in zip(t["joints"], step) if s == 1.0 and j in q)
+            # (where the gripper changes, at CRAM's step itself: it waits there anyway)
+            gap = off(step) if gate else min(off(ctrl[i]) for i in range(max(0, k - behind), k + 1))
             if gap > (ARRIVED if gate else LAG):
                 send(k)
                 self.t = now
@@ -163,7 +185,7 @@ class Act(py_trees.behaviour.Behaviour):
             if gate:
                 self.hold, self.fingers = now, joints()[t["joints"][-1][0]]
         # one tick ahead, but not past the next change of the gripper (waited for there)
-        i, last = min(k + 1, n - 1) if gate else k, min(int(self.k) + round(TICK / t["dt"]), n - 1)
+        i, last = min(k + 1, n - 1) if gate else k, min(int(self.k) + round(ramp / t["dt"]), n - 1)
         while i < last and abs(ctrl[i + 1][-1] - ctrl[i][-1]) <= 1:
             i += 1
         send(i)
