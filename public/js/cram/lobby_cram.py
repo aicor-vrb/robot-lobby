@@ -80,10 +80,11 @@ DT = 0.05  # s: the kinematic executor's control step, if it does not say
 # fixed_jaw: one jaw does not move (the first finger): CRAM, which brings the point its
 # fingers meet (here: at that jaw) to the middle of what it grasps, is given the grasp
 # half the object's width over towards that jaw, and this much more: the jaw comes down
-# beside it, the other pushes it against it. (Parked: the model's initial state, as the
-# lobby spawns it: model_park.) max_velocity: of every joint in CRAM's plans (rad/s, m/s). tuning: PickUpAction's and
-# PlaceAction's parameters (approach_clearance, retreat_distance: 0.1 m by default, how
-# far over the grasp it comes from and lifts to).
+# beside it, the other pushes it against it. park: the arm's joints when parked (none:
+# the model's initial state, as the lobby spawns it; within the joints' ranges:
+# park_pose). max_velocity: of every joint in CRAM's plans (rad/s, m/s). tuning:
+# PickUpAction's and PlaceAction's parameters (approach_clearance, retreat_distance: 0.1 m
+# by default, how far over the grasp it comes from and lifts to).
 ROBOTS = {
     "mjcf_assets/robots/mujoco_menagerie/franka_emika_panda/panda.xml": {
         "root": "link0", "arm_root": "link0", "arm_tip": "link7", "hand": "hand",
@@ -118,6 +119,9 @@ ROBOTS = {
 # aicor's: menagerie's with a stiffer hand (the same ctrl) and Franka's ready pose as home
 ROBOTS["mjcf_assets/robots/aicor/franka_emika_panda/franka_emika_panda.xml"] = \
     ROBOTS["mjcf_assets/robots/mujoco_menagerie/franka_emika_panda/panda.xml"]
+# custom/soarm101: menagerie's with a keyframe (its park pose)
+ROBOTS["mjcf_assets/robots/custom/soarm101/soarm101.xml"] = \
+    ROBOTS["mjcf_assets/robots/mujoco_menagerie/robotstudio_so101/so101.xml"]
 
 # Objects that look the same turned by any of these rotations of their own frame (a
 # cube: the 24 that put its faces on its faces): not held, CRAM is told the one of
@@ -200,13 +204,23 @@ def add_tcp_body(world, parent, name, offset, quat=None, size=None):
     return b
 
 
-def model_park(path, S):
-    """The park pose: the model's initial state, as the lobby spawns it (its first
-    keyframe, else its qpos0); {joint: position} of its 1-DoF joints, not the gripper's."""
+def park_pose(path, S):
+    """The park pose, {joint: position} of the model's 1-DoF joints, not the gripper's:
+    ROBOTS' park if it has one, else the model's initial state, as the lobby spawns it
+    (its first keyframe, else its qpos0); within each joint's range (a plan cannot get
+    beyond it)."""
     m = mujoco.MjModel.from_xml_path(path)
     qpos = m.key_qpos.reshape(m.nkey, m.nq)[0] if m.nkey else m.qpos0
-    return {m.joint(j).name: float(qpos[m.jnt_qposadr[j]]) for j in range(m.njnt)
-            if m.jnt_type[j] in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE) and m.joint(j).name not in S["open"]}
+    out = {}
+    for j in range(m.njnt):
+        name = m.joint(j).name
+        if m.jnt_type[j] not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE) or name in S["open"]:
+            continue
+        q = float(S["park"][name]) if name in S.get("park", {}) else float(qpos[m.jnt_qposadr[j]])
+        if m.jnt_limited[j]:
+            q = min(max(q, float(m.jnt_range[j][0])), float(m.jnt_range[j][1]))
+        out[name] = q
+    return out
 
 
 def make_robot_class(S: dict, park: dict) -> type[AbstractRobot]:
@@ -306,10 +320,11 @@ class Task:
     CRAM holds stays held); each action first takes the lobby's joints and the
     object's pose."""
 
-    def __init__(self, robot, base, obj, grasp_height=0.025):
+    def __init__(self, robot, base, obj, grasp_height=0.025, env=()):
         if robot not in ROBOTS:
             raise KeyError(f"CRAM has no robot class for {robot} (lobby_cram.ROBOTS: {', '.join(ROBOTS)})")
         self.robot, self.base, self.obj, self.grasp_height = robot, [float(v) for v in base], obj, grasp_height
+        self.env = [(m, [float(v) for v in pose]) for m, *pose in env or ()]
         self.S = ROBOTS[robot]
 
     def build(self, joints, obj_pose):
@@ -320,12 +335,15 @@ class Task:
             add_tcp_body(world, parent, name, offset, size=0.0015)
         if self.robot not in _classes:
             path = ASSETS + self.robot.removeprefix("mjcf_assets/")
-            _classes[self.robot] = make_robot_class(S, model_park(path, S))
+            _classes[self.robot] = make_robot_class(S, park_pose(path, S))
         self.world, self.r = world, _classes[self.robot].from_world(world)
         # the lobby's floor (z 0), for CRAM's collision avoidance: without it, a plan may
         # put the hand where the floor is
         floor = MJCFParser.from_xml_string(FLOOR).create_world()
         world.merge_world_at_pose(floor, _tf(0, 0, -self.base[2], 0))
+        for model, (x, y, z, yaw) in self.env:  # (what stands around, fixed: a table the robot is on)
+            world.merge_world_at_pose(MJCFParser.from_file(ASSETS + model.removeprefix("mjcf_assets/")).create_world(),
+                                      _tf(*self.to_base(x, y, z), yaw - self.base[3]))
         ow = MJCFParser.from_file(ASSETS + self.obj.removeprefix("mjcf_assets/")).create_world()
         name = next(b for b in ow.bodies if b is not ow.root).name.name  # (e.g. cube.xml's "cube")
         world.merge_world_at_pose(ow, _tf(0, 0, 0, 0))
@@ -374,6 +392,12 @@ class Task:
         a = self.S["gripper"]
         j, k = self.S["ctrl"][a]
         return {"index": acts.index(a), "open": self.S["open"][j] * k, "closed": self.S["closed"][j] * k}
+
+    def to_base(self, x, y, z):
+        """A point of the lobby's world in the base's frame (CRAM's world's)."""
+        bx, by, bz, byaw = self.base
+        c, s = math.cos(byaw), math.sin(byaw)
+        return c * (x - bx) + s * (y - by), -s * (x - bx) + c * (y - by), z - bz
 
     def attached(self):
         """Whether CRAM's world has the object held (not where it was put)."""
@@ -458,15 +482,16 @@ def _failed(e):
     return Reply(ok=False, error=f"{type(e).__name__}: {e}"[:600], where=traceback.format_exc()[-1500:])
 
 
-def start(robot, base, joints, obj, obj_pose, grasp_height=0.025):
+def start(robot, base, joints, obj, obj_pose, grasp_height=0.025, env=()):
     """CRAM's world for act(): `robot` (a model of ROBOTS) with its base at `base`
     [x, y, z, yaw] in the lobby, its joints {name: position}, the object `obj` (a
     model path) at `obj_pose` ([x, y, z, yaw] or [x, y, z, qw, qx, qy, qz]: its
-    body's)."""
+    body's), and `env`: [[model, x, y, z, yaw]] that stand around, fixed (the
+    table the robot is on), each at its origin's pose in the lobby."""
     global TASK
     t0 = time.time()
     try:
-        TASK = Task(robot, base, obj, grasp_height)
+        TASK = Task(robot, base, obj, grasp_height, env)
         TASK.build(joints, obj_pose)
         return Reply(ok=True, secs=round(time.time() - t0, 2), obj=TASK.obj_in_lobby())
     except Exception as e:

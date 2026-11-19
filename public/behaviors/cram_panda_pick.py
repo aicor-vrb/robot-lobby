@@ -32,8 +32,11 @@ import lobby
 
 PANDA = "mjcf_assets/robots/aicor/franka_emika_panda/franka_emika_panda.xml"  # (menagerie's, a stiffer hand)
 CUBE = "mjcf_assets/objects/custom/cube/cube.xml"
-THINGS = [(PANDA, 0.0, 0.0, 0.0), (CUBE, 0.5, 0.0, 0.0)]
-TARGET = (0.45, 0.2, 0.025)  # where the cube's centre goes (m, in the world)
+TABLE = "mjcf_assets/environments/custom/white_table/white_table.xml"  # (80 x 80 cm)
+TOP = 0.725                  # its top (m): the arm and the cube on it
+ARM_AT = (-0.25, 0.0)        # the arm's base on the table (the table at the origin), reaching towards +x
+THINGS = [(TABLE, 0.0, 0.0, 0.0), (PANDA, *ARM_AT, 0.0, TOP), (CUBE, ARM_AT[0] + 0.5, ARM_AT[1] + 0.0, 0.0, TOP)]
+TARGET = (ARM_AT[0] + 0.45, ARM_AT[1] + 0.2, TOP + 0.025)  # where the cube's centre goes (m, in the world)
 GRASP_HEIGHT = 0.045         # m over the cube's bottom (CRAM's ShapeSortingPiece; it brings the TCP 1.8 cm lower
                              # still: the fingers' reach), so the Panda's fingers close at the cube's middle
 NEAR = 0.02                  # m: a place is done with the cube this near TARGET
@@ -79,7 +82,7 @@ class Ready(py_trees.behaviour.Behaviour):
     (its joints are CRAM's)."""
 
     def update(self):
-        plan["arm"], plan["cube"] = spawn.names
+        plan["table"], plan["arm"], plan["cube"] = spawn.names
         ph = lobby.physics()
         want = dict(noslip_iterations=NOSLIP, cone=CONE, **({"stateHz": SYNC} if lobby.networked() else {}))
         if any(ph.get(k) != v for k, v in want.items()):
@@ -92,9 +95,10 @@ class Ready(py_trees.behaviour.Behaviour):
 
 
 def start_cell():
-    """CRAM's world from the lobby's: the Panda at its base, the cube."""
-    p = lobby.pose(plan["arm"])
-    return lobby.cram_call("start", PANDA, [p["x"], p["y"], 0.0, p["yaw"]], joints(), CUBE, cube(), grasp_height=GRASP_HEIGHT)
+    """CRAM's world from the lobby's: the Panda at its base, the cube, the table."""
+    p, t = lobby.pose(plan["arm"]), lobby.pose(plan["table"])
+    return lobby.cram_call("start", PANDA, [p["x"], p["y"], TOP, p["yaw"]], joints(), CUBE, cube(), grasp_height=GRASP_HEIGHT,
+                           env=[[TABLE, t["x"], t["y"], 0.0, t["yaw"]]])
 
 
 class Act(py_trees.behaviour.Behaviour):
@@ -134,7 +138,7 @@ class Act(py_trees.behaviour.Behaviour):
                 return Status.RUNNING
             v = r.get("value") if isinstance(r.get("value"), dict) else {}
             if not (r.get("ok") and v.get("ok")):
-                return self.fail("CRAM: " + str(v.get("error") or r.get("error")).splitlines()[0][:150])
+                return self.fail("CRAM: " + str(v.get("error") or r.get("error")).strip())  # (all of it: the row's tooltip)
             self.traj, self.k, self.t, self.since, self.hold, self.fingers = v, 0.0, lobby.time(), lobby.time(), 0.0, None
             self.prev, self.iv = lobby.time(), TICK
             note = " (CRAM's world built anew: the lobby's Panda does not hold the cube)" if v["rebuilt"] else ""

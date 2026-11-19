@@ -14,10 +14,13 @@ import py_trees
 from py_trees.common import Status
 import lobby
 
-ARM = "mjcf_assets/robots/mujoco_menagerie/robotstudio_so101/so101.xml"
+ARM = "mjcf_assets/robots/custom/soarm101/soarm101.xml"  # (menagerie's with a keyframe: its park pose)
 CUBE = "mjcf_assets/objects/custom/cube/cube.xml"
-THINGS = [(ARM, 0.0, 0.0, 0.0), (CUBE, 0.25, 0.0, 0.0)]
-TARGET = (0.2, 0.15, 0.025)  # where the cube's centre goes (m, in the world)
+TABLE = "mjcf_assets/environments/custom/white_table/white_table.xml"  # (80 x 80 cm)
+TOP = 0.725                  # its top (m): the arm and the cube on it
+ARM_AT = (-0.2, 0.0)         # the arm's base on the table (the table at the origin), reaching towards +x
+THINGS = [(TABLE, 0.0, 0.0, 0.0), (ARM, *ARM_AT, 0.0, TOP), (CUBE, ARM_AT[0] + 0.2, ARM_AT[1] - 0.15, 0.0, TOP)]
+TARGET = (ARM_AT[0] + 0.2, ARM_AT[1] + 0.15, TOP + 0.025)  # where the cube's centre goes (m, in the world)
 GRASP_HEIGHT = 0.03          # m over the cube's bottom (CRAM's ShapeSortingPiece): the jaws' tips some 1.2 cm over the floor
 NEAR = 0.02                  # m: a place is done with the cube this near TARGET
 HELD = 0.04                  # m: the cube this near the TCP (between the fingers): held
@@ -31,7 +34,7 @@ GRIP = 0.3                   # s (simulated): after the gripper moved, the playb
 FINGERS_STILL = 0.003        # rad: and until its jaw moves less than this in a tick
 NET = 0.03                   # s (wall): about how late a server's state arrives here, and a command there (networked)
 SETTLE = 10                  # steps after the last for the arm to get there
-TRIES = 3                    # picks, and picks-and-places, at most
+TRIES = 10                    # picks, and picks-and-places, at most
 NOSLIP = 10                  # the noslip post-pass's iterations (a held cube slips less)
 CONE = "pyramidal"           # the friction cone
 SYNC = 60                    # a server's world: its states a second (World panel's Sync rate; fresher, the arm's lag judged better)
@@ -62,7 +65,7 @@ class Ready(py_trees.behaviour.Behaviour):
     (its joints are CRAM's)."""
 
     def update(self):
-        plan["arm"], plan["cube"] = spawn.names
+        plan["table"], plan["arm"], plan["cube"] = spawn.names
         ph = lobby.physics()
         want = dict(noslip_iterations=NOSLIP, cone=CONE, **({"stateHz": SYNC} if lobby.networked() else {}))
         if any(ph.get(k) != v for k, v in want.items()):
@@ -75,9 +78,10 @@ class Ready(py_trees.behaviour.Behaviour):
 
 
 def start_cell():
-    """CRAM's world from the lobby's: the arm at its base, the cube."""
-    p = lobby.pose(plan["arm"])
-    return lobby.cram_call("start", ARM, [p["x"], p["y"], 0.0, p["yaw"]], joints(), CUBE, cube(), grasp_height=GRASP_HEIGHT)
+    """CRAM's world from the lobby's: the arm at its base, the cube, the table."""
+    p, t = lobby.pose(plan["arm"]), lobby.pose(plan["table"])
+    return lobby.cram_call("start", ARM, [p["x"], p["y"], TOP, p["yaw"]], joints(), CUBE, cube(), grasp_height=GRASP_HEIGHT,
+                           env=[[TABLE, t["x"], t["y"], 0.0, t["yaw"]]])
 
 
 class Act(py_trees.behaviour.Behaviour):
@@ -117,7 +121,7 @@ class Act(py_trees.behaviour.Behaviour):
                 return Status.RUNNING
             v = r.get("value") if isinstance(r.get("value"), dict) else {}
             if not (r.get("ok") and v.get("ok")):
-                return self.fail("CRAM: " + str(v.get("error") or r.get("error")).splitlines()[0][:150])
+                return self.fail("CRAM: " + str(v.get("error") or r.get("error")).strip())  # (all of it: the row's tooltip)
             self.traj, self.k, self.t, self.since, self.hold, self.fingers = v, 0.0, lobby.time(), lobby.time(), 0.0, None
             self.prev, self.iv = lobby.time(), TICK
             note = " (CRAM's world built anew: the lobby's arm does not hold the cube)" if v["rebuilt"] else ""
