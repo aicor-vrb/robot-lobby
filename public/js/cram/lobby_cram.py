@@ -13,17 +13,20 @@ lobby plays them back in its physics, watches how it goes and asks for the next 
 in one go (park, pick, place, park from one state).
 
 The robot's CRAM class is made from ROBOTS' data (arm root and tip, TCP, the two
-fingers' joints with their open and closed values, approach and closing axes in the
-TCP frame, park pose), not hand written. Models are read from /shared/mjcf_assets,
+fingers (a jaw that does not move: no joint), the gripper's joints when open and
+closed, approach and closing axes in the TCP frame; its park pose: the model's own), not
+hand written. Models are read from /shared/mjcf_assets,
 the lobby's library, mounted in every session of the hub."""
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass
 
+import mujoco
 import numpy as np
 
 from semantic_digital_twin.adapters.mjcf import MJCFParser
@@ -34,6 +37,8 @@ from semantic_digital_twin.robots.robot_part_mixins import HasOneArm, HasTwoFing
 from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm, EndEffector, Finger
 from semantic_digital_twin.semantic_annotations.semantic_annotations import ShapeSortingPiece
 from semantic_digital_twin.world_description.connections import FixedConnection
+from semantic_digital_twin.world_description.geometry import Box, Scale
+from semantic_digital_twin.world_description.shape_collection import ShapeCollection
 from semantic_digital_twin.world_description.world_entity import Body
 from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Point3, Pose, Vector3
 from coraplex.plans.context_extensions import RobotAccess
@@ -46,23 +51,73 @@ from cramph.context import StatechartContext
 from cramph.statechart import Statechart
 
 ASSETS = "/shared/mjcf_assets/"
+
+
+# SDT's MJCF parser has no capsules (the SO-ARM101's fixed jaw has one, 1 mm thick):
+# read as cylinders of the same radius and half length (their rounded ends left out).
+def _capsules_as_cylinders(parse_geom):
+    def parse(self, mujoco_geom):
+        if mujoco_geom.type == mujoco.mjtGeom.mjGEOM_CAPSULE:
+            mujoco_geom.type = mujoco.mjtGeom.mjGEOM_CYLINDER
+        return parse_geom(self, mujoco_geom=mujoco_geom)
+    parse.lobby = True
+    return parse
+
+
+if not getattr(MJCFParser.parse_geom, "lobby", False):
+    MJCFParser.parse_geom = _capsules_as_cylinders(MJCFParser.parse_geom)
+
 DT = 0.05  # s: the kinematic executor's control step, if it does not say
 
 # The robots CRAM can drive here, by the lobby's model path. tcp: a body made for the
-# tool frame (CRAM's is a body), `offset` from `hand`. ctrl: the lobby's actuators,
-# each the target of one CRAM joint, times `scale` (the Panda's gripper actuator: 0..255
-# for 0..0.04 m of each finger).
+# tool frame (CRAM's is a body), at `offset` from `hand` and turned by `quat` (w, x, y,
+# z; none: not turned). fingers: [root body, tip body, joint (None: a jaw that does not
+# move)]; tips: bodies made for fingertips, [name, parent, offset] (CRAM measures the
+# gripper's width between its fingers' tip bodies: a jaw's own body, at its hinge, does
+# not move away as it opens); open, closed: the gripper's joints then. ctrl: the lobby's actuators, each the
+# target of one CRAM joint, times `scale` (the Panda's gripper actuator: 0..255 for
+# 0..0.04 m of each finger); gripper: the one of them that opens and closes it.
+# fixed_jaw: one jaw does not move (the first finger): CRAM, which brings the point its
+# fingers meet (here: at that jaw) to the middle of what it grasps, is given the grasp
+# half the object's width over towards that jaw, and this much more: the jaw comes down
+# beside it, the other pushes it against it. (Parked: the model's initial state, as the
+# lobby spawns it: model_park.) max_velocity: of every joint in CRAM's plans (rad/s, m/s). tuning: PickUpAction's and
+# PlaceAction's parameters (approach_clearance, retreat_distance: 0.1 m by default, how
+# far over the grasp it comes from and lifts to).
 ROBOTS = {
     "mjcf_assets/robots/mujoco_menagerie/franka_emika_panda/panda.xml": {
         "root": "link0", "arm_root": "link0", "arm_tip": "link7", "hand": "hand",
         "tcp": "lobby_tcp", "offset": [0, 0, 0.1034],
         "fingers": [["hand", "left_finger", "finger_joint1"], ["hand", "right_finger", "finger_joint2"]],
-        "open": [0.04, 0.04], "closed": [0.0, 0.0], "approach": "z", "closing": "y",
-        "park": {f"joint{i + 1}": v for i, v in enumerate([0, 0, 0, -1.57079, 0, 1.57079, -0.7853])},
+        "open": {"finger_joint1": 0.04, "finger_joint2": 0.04}, "closed": {"finger_joint1": 0.0, "finger_joint2": 0.0},
+        "approach": "z", "closing": "y",
         "ctrl": {**{f"actuator{i}": [f"joint{i}", 1.0] for i in range(1, 8)},
                  "actuator8": ["finger_joint1", 255 / 0.04]},
+        "gripper": "actuator8",
+    },
+    # The SO-ARM101: 5 joints, one jaw that moves (the joint "gripper", a hinge: 0.8 rad
+    # opens it 7.4 cm, -0.17 shuts it). Its TCP: the site gripperframe (at the jaws'
+    # tips, x out of them, z the way they open), 5 mm on along z: halfway across a 5 cm
+    # cube held against the fixed jaw (2 cm on the site's -z side).
+    "mjcf_assets/robots/mujoco_menagerie/robotstudio_so101/so101.xml": {
+        "root": "base", "arm_root": "base", "arm_tip": "gripper", "hand": "gripper",
+        "tcp": "lobby_tcp", "offset": [0.017, -0.000218, -0.098127], "quat": [0.7071068, 0, 0.7071068, 0],
+        "fingers": [["gripper", "lobby_fixed_tip", None], ["moving_jaw_so101_v1", "lobby_moving_tip", "gripper"]],
+        "tips": [["lobby_fixed_tip", "gripper", [-0.0081, 0, -0.101]],  # (the jaws' tip spheres)
+                 ["lobby_moving_tip", "moving_jaw_so101_v1", [-0.012, -0.078, 0.0192]]],
+        "fixed_jaw": 0.002,
+        "open": {"gripper": 0.8}, "closed": {"gripper": -0.17},
+        "approach": "x", "closing": "z",
+        "ctrl": {j: [j, 1.0] for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")},
+        "gripper": "gripper",
+        "max_velocity": 1.0,
+        # (pointing down, its TCP gets no higher than some 9 cm: the wrist's limit)
+        "tuning": {"approach_clearance": 0.03, "retreat_distance": 0.04},
     },
 }
+# aicor's: menagerie's with a stiffer hand (the same ctrl) and Franka's ready pose as home
+ROBOTS["mjcf_assets/robots/aicor/franka_emika_panda/franka_emika_panda.xml"] = \
+    ROBOTS["mjcf_assets/robots/mujoco_menagerie/franka_emika_panda/panda.xml"]
 
 # Objects that look the same turned by any of these rotations of their own frame (a
 # cube: the 24 that put its faces on its faces): not held, CRAM is told the one of
@@ -128,18 +183,35 @@ def _tf(x, y, z, yaw):
     return HomogeneousTransformationMatrix.from_xyz_rpy(float(x), float(y), float(z), 0.0, 0.0, float(yaw))
 
 
-def add_tcp_body(world, parent, name, offset):
-    """The TCP as a body fixed to `parent` at `offset`: CRAM's tool frame is a body."""
+def add_tcp_body(world, parent, name, offset, quat=None, size=None):
+    """The TCP as a body fixed to `parent` at `offset`, turned by `quat` (w, x, y, z):
+    CRAM's tool frame is a body (fingertips too: a cube `size` m across for their
+    collision shape, which CRAM finds a fingertip's face by)."""
+    w, x, y, z = quat or (1.0, 0.0, 0.0, 0.0)
     with world.modify_world():
         b = Body(name=PrefixedName(name))
+        if size:
+            b.collision = ShapeCollection(shapes=[Box(origin=HomogeneousTransformationMatrix.from_xyz_quaternion(
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, reference_frame=b), scale=Scale(size, size, size))], reference_frame=b)
         world.add_kinematic_structure_entity(b)
         world.add_connection(FixedConnection(parent=world.get_body_by_name(parent), child=b,
-                                             parent_T_connection_expression=_tf(*offset, 0.0)))
+                                             parent_T_connection_expression=HomogeneousTransformationMatrix.from_xyz_quaternion(
+                                                 *[float(v) for v in offset], float(x), float(y), float(z), float(w))))
     return b
 
 
-def make_robot_class(S: dict) -> type[AbstractRobot]:
-    """A CRAM robot class from ROBOTS' data: one arm, a two-finger gripper."""
+def model_park(path, S):
+    """The park pose: the model's initial state, as the lobby spawns it (its first
+    keyframe, else its qpos0); {joint: position} of its 1-DoF joints, not the gripper's."""
+    m = mujoco.MjModel.from_xml_path(path)
+    qpos = m.key_qpos.reshape(m.nkey, m.nq)[0] if m.nkey else m.qpos0
+    return {m.joint(j).name: float(qpos[m.jnt_qposadr[j]]) for j in range(m.njnt)
+            if m.jnt_type[j] in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE) and m.joint(j).name not in S["open"]}
+
+
+def make_robot_class(S: dict, park: dict) -> type[AbstractRobot]:
+    """A CRAM robot class from ROBOTS' data: one arm, a two-finger gripper (a finger
+    may be a jaw that does not move)."""
 
     def body(r, n):
         return r._world.get_body_in_branch_by_name(r, n)
@@ -166,10 +238,11 @@ def make_robot_class(S: dict) -> type[AbstractRobot]:
             self._setup_hardware_interfaces_for_active_connections()
 
         def setup_joint_states(self):
-            joints = [self._world.get_connection_by_name(f[2]) for f in S["fingers"]]
-            return [JointState.from_mapping(name=PrefixedName("open", prefix=self.name.name), mapping=dict(zip(joints, S["open"])),
+            def mapping(values):
+                return {self._world.get_connection_by_name(j): v for j, v in values.items()}
+            return [JointState.from_mapping(name=PrefixedName("open", prefix=self.name.name), mapping=mapping(S["open"]),
                                             state_type=GripperState.OPEN),
-                    JointState.from_mapping(name=PrefixedName("close", prefix=self.name.name), mapping=dict(zip(joints, S["closed"])),
+                    JointState.from_mapping(name=PrefixedName("close", prefix=self.name.name), mapping=mapping(S["closed"]),
                                             state_type=GripperState.CLOSE)]
 
         @property
@@ -191,7 +264,7 @@ def make_robot_class(S: dict) -> type[AbstractRobot]:
 
         def setup_joint_states(self):
             return [JointState.from_mapping(name=PrefixedName("park", prefix=self.name.name),
-                                            mapping={self._world.get_connection_by_name(j): v for j, v in S["park"].items()},
+                                            mapping={self._world.get_connection_by_name(j): v for j, v in park.items()},
                                             state_type=StaticJointState.PARK)]
 
         @classmethod
@@ -242,9 +315,12 @@ class Task:
     def build(self, joints, obj_pose):
         S = self.S
         world = MJCFParser.from_file(ASSETS + self.robot.removeprefix("mjcf_assets/")).create_world()
-        add_tcp_body(world, S["hand"], S["tcp"], S["offset"])
+        add_tcp_body(world, S["hand"], S["tcp"], S["offset"], S.get("quat"))
+        for name, parent, offset in S.get("tips", []):
+            add_tcp_body(world, parent, name, offset, size=0.0015)
         if self.robot not in _classes:
-            _classes[self.robot] = make_robot_class(S)
+            path = ASSETS + self.robot.removeprefix("mjcf_assets/")
+            _classes[self.robot] = make_robot_class(S, model_park(path, S))
         self.world, self.r = world, _classes[self.robot].from_world(world)
         # the lobby's floor (z 0), for CRAM's collision avoidance: without it, a plan may
         # put the hand where the floor is
@@ -263,9 +339,9 @@ class Task:
 
     def sync(self, joints, obj_pose):
         """The lobby's joints {name: position} (not the fingers') and the object's pose [x, y, z, yaw] or
-        [x, y, z, qw, qx, qy, qz] (its body's, in the lobby's world)."""
+        [x, y, z, qw, qx, qy, qz] (its body's, in the lobby's world; held: its position only)."""
         w = self.world
-        fingers = {f[2] for f in self.S["fingers"]}
+        fingers = set(self.S["open"])
         with w.modify_world():
             for name, q in (joints or {}).items():
                 if name in fingers:
@@ -286,9 +362,18 @@ class Task:
             c, s = math.cos(byaw), math.sin(byaw)
             dx, dy = x - bx, y - by
             qb = _qmul([math.cos(byaw / 2), 0, 0, -math.sin(byaw / 2)], q)
+            if self.attached():  # held: where the lobby has it, turned as CRAM has had it since the grasp (a few
+                qb = _mat_to_quat(self.body.global_pose.to_np()[:3, :3])  # degrees off in the fingers: an arm of 5 joints
+                # could not turn it upright to put it down, and on the floor it settles upright anyway)
             with w.modify_world():  # (a pose in the world's frame: below the gripper too, once held)
                 self.body.parent_connection.origin = HomogeneousTransformationMatrix.from_xyz_quaternion(
                     c * dx + s * dy, -s * dx + c * dy, z - bz, qb[1], qb[2], qb[3], qb[0], reference_frame=w.root)
+
+    def gripper(self, acts):
+        """The gripper's actuator: {index (in acts), open, closed (its targets then)}."""
+        a = self.S["gripper"]
+        j, k = self.S["ctrl"][a]
+        return {"index": acts.index(a), "open": self.S["open"][j] * k, "closed": self.S["closed"][j] * k}
 
     def attached(self):
         """Whether CRAM's world has the object held (not where it was put)."""
@@ -316,13 +401,20 @@ class Task:
             return ParkArmsAction(arms=r.all_arms)
         if action == "pick":
             [g] = self.piece.grasp_candidates()
-            return PickUpAction(grasp=g, arm=r.arm)
+            if "fixed_jaw" in self.S:  # (the grasp frame's y: the closing axis, the fixed jaw on its -y side)
+                d = g.width_along_closing_axis / 2 + self.S["fixed_jaw"]
+                M = g.grasp_pose.to_np() @ np.array([[1, 0, 0, 0], [0, 1, 0, -d], [0, 0, 1, 0], [0, 0, 0, 1.0]])
+                rf = g.grasp_pose.reference_frame
+                g = dataclasses.replace(g, grasp_pose=Pose(position=Point3(*M[:3, 3], reference_frame=rf),
+                                                           orientation=g.grasp_pose.orientation, reference_frame=rf))
+            return PickUpAction(grasp=g, arm=r.arm, **self.S.get("tuning", {}))
         if action == "place":
             bx, by, bz, byaw = self.base
             c, s = math.cos(byaw), math.sin(byaw)
             dx, dy = target[0] - bx, target[1] - by
             p = Point3(c * dx + s * dy, -s * dx + c * dy, target[2] - bz, reference_frame=self.world.root)
-            return PlaceAction(object_designator=self.piece, target_location=Pose(position=p, reference_frame=self.world.root))
+            return PlaceAction(object_designator=self.piece, target_location=Pose(position=p, reference_frame=self.world.root),
+                               **self.S.get("tuning", {}))
         raise ValueError(f"no action {action} (park, pick, place)")
 
     def run(self, nodes):
@@ -390,7 +482,7 @@ def act(action, joints, obj_pose, held=None, target=None):
     while the lobby's robot does not (a grasp that missed, the object dropped): the
     world is built anew from the lobby's state. Returns Reply {ok, actuators, joints
     ([joint, scale] each actuator's target is of), dt, ctrl: [[target per actuator]
-    every dt s], held (CRAM's, after it), obj (where
+    every dt s], gripper ({index, open, closed}: its actuator's), held (CRAM's, after it), obj (where
     CRAM has the object after it, in the lobby's world), rebuilt, secs} or {ok:
     False, error}."""
     t0 = time.time()
@@ -405,8 +497,8 @@ def act(action, joints, obj_pose, held=None, target=None):
         else:
             TASK.sync(joints, obj_pose)
         acts, ctrl, dt = TASK.run([TASK.node(action, target)])
-        return Reply(ok=True, actuators=acts, joints=[TASK.S["ctrl"][a] for a in acts], dt=dt, ctrl=ctrl, held=TASK.attached(), obj=TASK.obj_in_lobby(),
-                     rebuilt=rebuilt, secs=round(time.time() - t0, 2))
+        return Reply(ok=True, actuators=acts, joints=[TASK.S["ctrl"][a] for a in acts], dt=dt, ctrl=ctrl, gripper=TASK.gripper(acts),
+                     held=TASK.attached(), obj=TASK.obj_in_lobby(), rebuilt=rebuilt, secs=round(time.time() - t0, 2))
     except Exception as e:
         return _failed(e)
 

@@ -30,7 +30,7 @@ import py_trees
 from py_trees.common import Status
 import lobby
 
-PANDA = "mjcf_assets/robots/mujoco_menagerie/franka_emika_panda/panda.xml"
+PANDA = "mjcf_assets/robots/aicor/franka_emika_panda/franka_emika_panda.xml"  # (menagerie's, a stiffer hand)
 CUBE = "mjcf_assets/objects/custom/cube/cube.xml"
 THINGS = [(PANDA, 0.0, 0.0, 0.0), (CUBE, 0.5, 0.0, 0.0)]
 TARGET = (0.45, 0.2, 0.025)  # where the cube's centre goes (m, in the world)
@@ -45,7 +45,7 @@ WAIT = 2.0                   # s (simulated): at most that long, for the cube's 
 TICK = 0.1                   # s (simulated): how often the Behavior panel ticks the tree
 LAG = 0.05                   # rad: the playback waits whenever the arm is this far behind CRAM's
 GRIP = 0.3                   # s (simulated): after the gripper moved, the playback waits at least this long,
-FINGERS_STILL = 0.0003       # m: and until its fingers move less than this in a tick (the Panda's close slowly)
+FINGERS_STILL = 0.0003       # m: and until its fingers move less than this in a tick (a jaw on a hinge: rad)
 NET = 0.03                   # s (wall): about how late a server's state arrives here, and a command there (networked)
 SETTLE = 10                  # steps after the last for the arm to get there
 TRIES = 3                    # picks, and picks-and-places, at most
@@ -143,6 +143,14 @@ class Act(py_trees.behaviour.Behaviour):
         ctrl, n = t["ctrl"], len(t["ctrl"])
         k = min(int(self.k), n - 1)
         step, done = ctrl[k], int(self.k) >= n + SETTLE  # (the last step's targets held a while for the arm)
+        g = t["gripper"]  # its actuator: index, open, closed (targets)
+        gi, finger = g["index"], t["joints"][g["index"]][0]
+
+        def opened(u):  # whether the gripper's target u is more open than closed
+            return (u - g["closed"]) / (g["open"] - g["closed"]) > 0.5
+
+        def changes(i):  # whether the gripper moves from step i to the next
+            return abs(ctrl[i + 1][gi] - ctrl[i][gi]) > 0.01 * abs(g["open"] - g["closed"])
         # the ticks' interval (s simulated; its recent longest): the ramps last
         # a half more, till the next tick's command is there
         self.iv, self.prev = max(TICK, min(now - self.prev, 1.0), 0.9 * self.iv), now
@@ -155,11 +163,11 @@ class Act(py_trees.behaviour.Behaviour):
         def send(i):  # the targets of step i, reached by the next tick's command (smoothly: ramped)
             lobby.set_actuators(plan["arm"], dict(zip(t["actuators"], ctrl[i])), ramp=ramp)
 
-        def off(u):  # how far the arm is from step u's joint targets (rad)
-            return max(abs(q[j] - v / s) for (j, s), v in zip(t["joints"], u) if s == 1.0 and j in q)
+        def off(u):  # how far the arm is from step u's joint targets (rad; not the gripper's)
+            return max(abs(q[j] - v / s) for i, ((j, s), v) in enumerate(zip(t["joints"], u)) if i != gi and j in q)
         # the next step: once the time for it has come and the arm is not far
         # behind; where the gripper changes, once the arm has got where CRAM has it
-        gate = 0 < k < n - 1 and abs(ctrl[k + 1][-1] - step[-1]) > 1
+        gate = 0 < k < n - 1 and changes(k)
         if now - self.since < WAIT:
             q = joints()
             # (where the gripper changes, at CRAM's step itself: it waits there anyway)
@@ -170,7 +178,7 @@ class Act(py_trees.behaviour.Behaviour):
                 self.feedback_message = f"step {k} of {n}: the arm {gap:.3f} rad from CRAM's"
                 return Status.RUNNING
         if self.fingers is not None:  # the gripper moved: on once its fingers stopped
-            f = joints()[t["joints"][-1][0]]
+            f = joints()[finger]
             moving, self.fingers = abs(f - self.fingers) > FINGERS_STILL, f
             if (moving or now - self.hold < GRIP) and now - self.hold < WAIT:
                 send(k)
@@ -183,16 +191,16 @@ class Act(py_trees.behaviour.Behaviour):
         if int(self.k) != k:
             self.since = now
             if gate:
-                self.hold, self.fingers = now, joints()[t["joints"][-1][0]]
+                self.hold, self.fingers = now, joints()[finger]
         # one tick ahead, but not past the next change of the gripper (waited for there)
         i, last = min(k + 1, n - 1) if gate else k, min(int(self.k) + round(ramp / t["dt"]), n - 1)
-        while i < last and abs(ctrl[i + 1][-1] - ctrl[i][-1]) <= 1:
+        while i < last and not changes(i):
             i += 1
         send(i)
         # watching it
-        if self.action == "pick" and step[-1] > 128 and math.dist(cube()[:3], self.cube0[:3]) > MOVED:
-            return self.fail("the cube moved before the grasp")  # (fingers still open: the gripper actuator > half)
-        if (self.held and self.action == "place" and step[-1] < 128 and not held()
+        if self.action == "pick" and opened(step[gi]) and math.dist(cube()[:3], self.cube0[:3]) > MOVED:
+            return self.fail("the cube moved before the grasp")  # (fingers still open)
+        if (self.held and self.action == "place" and not opened(step[gi]) and not held()
                 and math.dist(cube()[:3], self.target) > NEAR):  # (before the release; down on the target already: as good)
             return self.fail("the cube slipped out of the fingers")
         if not done:
@@ -202,8 +210,7 @@ class Act(py_trees.behaviour.Behaviour):
         if self.action == "pick":
             c, p, q = cube(), tcp(), joints()
             print(f"pick: the cube {[round(a - b, 3) for a, b in zip(c[:3], p)]} from the TCP, tilted "
-                  f"{math.degrees(math.acos(min(1, 1 - 2 * (c[4] ** 2 + c[5] ** 2)))):.0f} deg, fingers "
-                  f"{q.get('finger_joint1', 0):.3f} {q.get('finger_joint2', 0):.3f}")
+                  f"{math.degrees(math.acos(min(1, 1 - 2 * (c[4] ** 2 + c[5] ** 2)))):.0f} deg, {finger} {q.get(finger, 0):.3f}")
             if not held():
                 return self.fail("the grasp missed")
         if self.action == "place":

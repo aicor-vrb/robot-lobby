@@ -58,6 +58,34 @@ while carried (aborted, picked again where it lay) 0.5 cm; cube spawned at yaw 0
 rad 0.6 / 0.2 cm. Binder sessions are culled after ~20 min idle: `cram.js` checks the
 saved one and launches anew.
 
+## SO-ARM101 with a cube: done (2026-11-19)
+
+The first step towards the SO-ARM101 banana demo by CRAM: `cram_so101_pick.py` (the
+Panda example's tree, its gripper conventions now read from `act`'s reply: `gripper`
+{index, open, closed}). `lobby_cram.ROBOTS` describes robots more generally now: a finger
+may be a jaw without a joint, `open`/`closed` map joints to values, the TCP may be turned
+(`quat`), `tips` adds fingertip bodies, `tuning` passes PickUpAction's/PlaceAction's
+parameters. What the SO-ARM101 needed:
+- SDT's MJCF parser has no capsules (one on the fixed jaw): read as cylinders (patched
+  in `lobby_cram`);
+- fingertip bodies with a small collision box on each jaw's tip: CRAM measures the
+  gripper's width between its fingers' tip bodies (the moving jaw's own body is at its
+  hinge: no width change, `MoveGripper/width` made no progress);
+- one fixed jaw: CRAM brings the point where the fingers meet (at the fixed jaw) to the
+  object's middle; the grasp is shifted half the object's width (+2 mm) towards the
+  fixed jaw (`fixed_jaw`), so that jaw comes down beside the cube;
+- 5 joints, pointing down: the TCP reaches no higher than ~9 cm and ~27 cm out (wrist
+  flex limit). `approach_clearance` 0.03, `retreat_distance` 0.04 (0.1 by default:
+  unreachable); cube at 25 cm, target (0.2, 0.15). At 30 cm out CRAM's plans stall;
+- a held object's orientation is no longer synced from the lobby (its position is):
+  4–5° of tilt in the jaws asked the 5-joint arm to turn it upright for the place
+  (`CartesianPose/orientation` stalled). The Panda too now.
+
+Headless (local): SO-ARM101 undisturbed 0.2 cm from the target; cube moved during the
+pick 0.2 cm; cube taken out of the jaws while carried 0.2 cm. Panda unchanged (0.4 / 0.5
+cm). Next: a table and a plate in CRAM's world, and the banana (its grasp across its
+middle, not along its body frame).
+
 ## Results (2026-11-18)
 
 Test scripts and raw output: the session scratchpad of 2026-11-17/18 (`lobby_pick*.py`,
