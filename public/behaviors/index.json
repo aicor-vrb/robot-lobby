@@ -1,6 +1,7 @@
 [
  {"name": "Panda pick & place by CRAM", "file": "cram_panda_pick.py" },
  {"name": "SO-ARM101 pick & place by CRAM", "file": "cram_so101_pick.py" },
+ {"name": "Panda and SO-ARM101 hand over by CRAM", "file": "cram_duo_pick.py" },
  {"name": "microduck_football", "file": "microduck_football.py" },
  {"name": "g1_transport", "file": "g1_transport.py" },
  {"name": "soarm101 pick&place", "file": "so101_banana.py" },

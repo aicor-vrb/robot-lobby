@@ -541,3 +541,218 @@ def pick_and_place(robot, base, joints, obj, obj_pose, target, grasp_height=0.02
         return Reply(ok=True, actuators=acts, dt=dt, ctrl=ctrl, secs=round(time.time() - t0, 2), end=t.obj_in_lobby())
     except Exception as e:
         return _failed(e)
+
+
+# ---- More than one robot in one CRAM world (scene_start, scene_act) ----
+
+def _renamed(S, tag):
+    """ROBOTS' data with the bodies made for it (TCP, fingertips) named for robot `tag`:
+    two robots in one world (CRAM finds bodies by name)."""
+    made = {S["tcp"], *(n for n, _, _ in S.get("tips", []))}
+
+    def r(n):
+        return f"{n}_{tag}" if n in made else n
+    return {**S, "tcp": r(S["tcp"]), "tips": [[r(n), p, o] for n, p, o in S.get("tips", [])],
+            "fingers": [[a, r(b), j] for a, b, j in S["fingers"]]}
+
+
+class Scene:
+    """Robots and objects in one CRAM world, in the lobby's frame (its origin, its z):
+    each robot of ROBOTS at its base's pose, the objects at theirs, what stands around
+    (fixed), the floor. An action is one robot's, planned with the others where they
+    are (in its way: CRAM's world has them); what one has put down another picks up.
+    The world stays between actions, as Task's."""
+
+    def __init__(self, robots, objects, env=()):
+        """robots: {name: [model, x, y, z, yaw]} (the lobby's names), objects: {name:
+        model}, env: [[model, x, y, z, yaw]]."""
+        for model, *_ in robots.values():
+            if model not in ROBOTS:
+                raise KeyError(f"CRAM has no robot class for {model} (lobby_cram.ROBOTS: {', '.join(ROBOTS)})")
+        self.robots = {n: (m, [float(v) for v in base]) for n, (m, *base) in robots.items()}
+        self.objects = dict(objects)
+        self.env = [(m, [float(v) for v in pose]) for m, *pose in env or ()]
+        self.S = {n: _renamed(ROBOTS[m], n) for n, (m, _) in self.robots.items()}
+        self.fingers = {j for S in self.S.values() for j in S["open"]}
+
+    def build(self, joints, poses):
+        world = MJCFParser.from_xml_string(FLOOR).create_world()  # (the lobby's floor, z 0)
+        for model, (x, y, z, yaw) in self.env:
+            world.merge_world_at_pose(MJCFParser.from_file(ASSETS + model.removeprefix("mjcf_assets/")).create_world(),
+                                      _tf(x, y, z, yaw))
+        self.r = {}
+        for n, (model, (x, y, z, yaw)) in self.robots.items():
+            S, path = self.S[n], ASSETS + model.removeprefix("mjcf_assets/")
+            rw = MJCFParser.from_file(path).create_world()
+            add_tcp_body(rw, S["hand"], S["tcp"], S["offset"], S.get("quat"))
+            for name, parent, offset in S.get("tips", []):
+                add_tcp_body(rw, parent, name, offset, size=0.0015)
+            world.merge_world_at_pose(rw, _tf(x, y, z, yaw))
+            key = (model, n)
+            if key not in _classes:
+                _classes[key] = make_robot_class(S, park_pose(path, S))
+            self.r[n] = _classes[key].from_world(world)
+            self.r[n].arm.end_effector.get_joint_state_by_type(GripperState.OPEN).apply_to(world)  # (nothing held)
+        self.world, self.body, self.free_parent, self.piece = world, {}, {}, {}
+        for o, model in self.objects.items():
+            ow = MJCFParser.from_file(ASSETS + model.removeprefix("mjcf_assets/")).create_world()
+            name = next(b for b in ow.bodies if b is not ow.root).name.name
+            world.merge_world_at_pose(ow, _tf(0, 0, 0, 0))
+            self.body[o] = b = next(b for b in world.bodies if b.name.name == name and b not in self.body.values())
+            self.free_parent[o] = b.parent_connection.parent
+            with world.modify_world():
+                self.piece[o] = ShapeSortingPiece(root=b, grasp_height=0.025)
+                world.add_semantic_annotations([self.piece[o]])
+        self.sync(joints, poses)
+
+    def sync(self, joints, poses, robot=None):
+        """The lobby's joints {robot: {name: position}} (not the fingers') and the
+        objects' poses {name: [x, y, z, yaw] or [x, y, z, qw, qx, qy, qz]} (held: their
+        position only); `robot`: the one about to act (a symmetric object's pose is
+        told as it looks from its base)."""
+        w = self.world
+        with w.modify_world():
+            for q in (joints or {}).values():
+                for name, v in (q or {}).items():
+                    if name in self.fingers:
+                        continue  # (as Task.sync)
+                    try:
+                        w.state[w.get_connection_by_name(name).raw_dof.id].position = float(v)
+                    except Exception:
+                        pass
+        w.notify_state_change()
+        yaw = self.robots[robot][1][3] if robot else 0.0
+        for o, pose in (poses or {}).items():
+            if pose is None or o not in self.body:
+                continue
+            x, y, z, *rest = [float(v) for v in pose]
+            q = [math.cos(rest[0] / 2), 0, 0, math.sin(rest[0] / 2)] if len(rest) == 1 else rest
+            turns = SYMMETRY.get(self.objects[o])
+            if self.holder(o):
+                q = _mat_to_quat(self.body[o].global_pose.to_np()[:3, :3])  # (as Task.sync)
+            elif turns:
+                q = _qmul([math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)],
+                          _canonical(_qmul([math.cos(yaw / 2), 0, 0, -math.sin(yaw / 2)], q), turns))
+            with w.modify_world():
+                self.body[o].parent_connection.origin = HomogeneousTransformationMatrix.from_xyz_quaternion(
+                    x, y, z, q[1], q[2], q[3], q[0], reference_frame=w.root)
+
+    def holder(self, o):
+        """The robot CRAM's world has object `o` held by (None: none)."""
+        p = self.body[o].parent_connection.parent
+        if p in (self.free_parent[o], self.world.root):
+            return None
+        roots = {id(r.root): n for n, r in self.r.items()}
+        while p is not None and id(p) not in roots:  # (up to a robot's root)
+            c = getattr(p, "parent_connection", None)
+            p = c.parent if c is not None else None
+        return roots.get(id(p)) if p is not None else None
+
+    def obj_in_lobby(self, o):
+        return [round(float(v), 4) for v in self.body[o].global_pose.to_np()[:3, 3]]
+
+    def node(self, robot, action, obj=None, target=None, grasp_height=None, tuning=None):
+        r, S = self.r[robot], self.S[robot]
+        tuning = {**S.get("tuning", {}), **(tuning or {})}
+        if action == "park":
+            return ParkArmsAction(arms=r.all_arms)
+        if action == "pick":
+            piece = self.piece[obj]
+            if grasp_height is not None:
+                piece.grasp_height = grasp_height
+            [g] = piece.grasp_candidates()
+            if "fixed_jaw" in S:  # (as Task.node)
+                d = g.width_along_closing_axis / 2 + S["fixed_jaw"]
+                M = g.grasp_pose.to_np() @ np.array([[1, 0, 0, 0], [0, 1, 0, -d], [0, 0, 1, 0], [0, 0, 0, 1.0]])
+                rf = g.grasp_pose.reference_frame
+                g = dataclasses.replace(g, grasp_pose=Pose(position=Point3(*M[:3, 3], reference_frame=rf),
+                                                           orientation=g.grasp_pose.orientation, reference_frame=rf))
+            return PickUpAction(grasp=g, arm=r.arm, **tuning)
+        if action == "place":
+            # (turned as the robot's base is: in Task's world, the base's frame, no turn)
+            yaw = self.robots[robot][1][3]
+            goal = HomogeneousTransformationMatrix.from_xyz_rpy(*[float(v) for v in target[:3]], 0.0, 0.0, yaw,
+                                                                reference_frame=self.world.root).pose
+            return PlaceAction(object_designator=self.piece[obj], target_location=goal, **tuning)
+        raise ValueError(f"no action {action} (park, pick, place)")
+
+    def run(self, robot, nodes):
+        """As Task.run, robot `robot`'s."""
+        S, world = self.S[robot], self.world
+        acts = list(S["ctrl"])
+        dofs = [world.get_connection_by_name(S["ctrl"][a][0]).raw_dof.id for a in acts]
+        scale = [S["ctrl"][a][1] for a in acts]
+        ctrl = []
+
+        def sample():
+            ctrl.append([round(float(world.state[d].position) * k, 5) for d, k in zip(dofs, scale)])
+        sample()
+        ex = KinematicallySimulatedPlanExecutor(StatechartContext.with_extensions(world, [RobotAccess(self.r[robot])]))
+        tick = ex.tick
+
+        def ticked(*a, **kw):
+            out = tick(*a, **kw)
+            sample()
+            return out
+        ex.tick = ticked
+        try:
+            sc = Statechart(context=ex.context)
+            sc.add_node(Sequence(nodes=nodes))
+            ex.compile(sc)
+            ex.execute()
+            dt = float(ex.time) / max(1, len(ctrl) - 1) if getattr(ex, "time", None) else DT
+        finally:
+            ex.close()
+        sample()
+        return acts, ctrl, round(dt, 4)
+
+    def gripper(self, robot, acts):
+        S = self.S[robot]
+        j, k = S["ctrl"][S["gripper"]]
+        return {"index": acts.index(S["gripper"]), "open": S["open"][j] * k, "closed": S["closed"][j] * k}
+
+
+SCENE = None  # scene_start()'s, for scene_act()
+
+
+def scene_start(robots, joints, objects, poses, env=()):
+    """CRAM's world for scene_act(): `robots` {name: [model, x, y, z, yaw]} (each a
+    model of ROBOTS, its base's pose in the lobby), their `joints` {name: {joint:
+    position}}, `objects` {name: model} at `poses` {name: pose} (as start's), `env`
+    (as start's)."""
+    global SCENE
+    t0 = time.time()
+    try:
+        SCENE = Scene(robots, objects, env)
+        SCENE.build(joints, poses)
+        return Reply(ok=True, secs=round(time.time() - t0, 2), objects={o: SCENE.obj_in_lobby(o) for o in SCENE.objects})
+    except Exception as e:
+        SCENE = None
+        return _failed(e)
+
+
+def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, grasp_height=None, tuning=None):
+    """One action of robot `robot`, as act()'s: 'park', 'pick' (object `obj`, its
+    grasp `grasp_height` m over its bottom) or 'place' (`obj` at `target`), planned
+    from the lobby's state: every robot's joints {name: {joint: position}}, the
+    objects' poses {name: pose}, and whether the lobby sees `obj` `held` by `robot`
+    (None: as CRAM has it). CRAM's world holding it while the lobby's robot does not:
+    built anew from the lobby's state. tuning: PickUpAction's and PlaceAction's
+    parameters over ROBOTS' (e.g. {"retreat_distance": 0.2}: lifted 20 cm, clear of
+    the other robot). Returns act()'s Reply (obj: where CRAM has
+    `obj` after it)."""
+    t0 = time.time()
+    if SCENE is None:
+        return Reply(ok=False, error="no scene: scene_start(...) first")
+    try:
+        rebuilt = bool(obj) and held is False and SCENE.holder(obj) == robot
+        if rebuilt:
+            SCENE.build(joints, poses)
+        SCENE.sync(joints, poses, robot)
+        acts, ctrl, dt = SCENE.run(robot, [SCENE.node(robot, action, obj, target, grasp_height, tuning)])
+        S = SCENE.S[robot]
+        return Reply(ok=True, actuators=acts, joints=[S["ctrl"][a] for a in acts], dt=dt, ctrl=ctrl,
+                     gripper=SCENE.gripper(robot, acts), held=bool(obj) and SCENE.holder(obj) == robot,
+                     obj=obj and SCENE.obj_in_lobby(obj), rebuilt=rebuilt, secs=round(time.time() - t0, 2))
+    except Exception as e:
+        return _failed(e)

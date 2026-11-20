@@ -254,3 +254,17 @@ lobby page / server ──WS── CRAM session (cramera image + a "lobby link" 
 1 → 2 → 7 → 6 (one known robot) → 9b (ParkArms) → 4/5 → 3 → 12 → 13 → 14 → the rest.
 The first milestone: a cell in the editor makes one robot in the lobby pick up a
 spawned cube, with CRAM's world built from the lobby's recipe.
+
+## Two robots in one CRAM world: done (2026-11-20)
+
+`lobby_cram.scene_start(robots, joints, objects, poses, env)` builds one CRAM world in the
+lobby's own frame (not a base's): each robot of ROBOTS at its base's pose (the bodies made
+for it, TCP and fingertips, named for it: `lobby_tcp_<name>`), the objects, the table, the
+floor. `scene_act(robot, action, joints, poses, obj, held, target, grasp_height)` plans one
+robot's action with the other where the lobby has it; what one put down the other picks up.
+Frames: a symmetric object's pose is told as it looks from the acting robot's base, and a
+place's target is turned as that base is (in the world's frame, yaw 0, the SO-ARM101 facing
+-x had to turn the cube 180 deg and stalled). Example: `cram_duo_pick.py` (the SO-ARM101 puts
+the cube in the middle, the Panda across the table takes it to its side): headless, local,
+success in 60 s, the cube 0.3 cm off. Not checked: whether CRAM keeps one arm clear of the
+other (the robot classes set up no collision rules).
