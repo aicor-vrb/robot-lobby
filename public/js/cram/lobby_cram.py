@@ -52,7 +52,8 @@ from giskardpy.motion_statechart.tasks.cartesian_tasks import CartesianPosition
 from cramph.context import StatechartContext
 from cramph.statechart import Statechart
 
-ASSETS = "/shared/mjcf_assets/"
+import os
+ASSETS = os.environ.get("LOBBY_ASSETS", "/shared/mjcf_assets/")  # (the lobby's library; elsewhere: LOBBY_ASSETS)
 
 
 # SDT's MJCF parser has no capsules (the SO-ARM101's fixed jaw has one, 1 mm thick):
@@ -876,5 +877,264 @@ def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, gr
         return Reply(ok=True, actuators=acts, joints=[S["ctrl"][a] for a in acts], dt=dt, ctrl=ctrl,
                      gripper=SCENE.gripper(robot, acts), held=bool(obj) and SCENE.holder(obj) == robot,
                      obj=obj and SCENE.obj_in_lobby(obj), rebuilt=rebuilt, secs=round(time.time() - t0, 2))
+    except Exception as e:
+        return _failed(e)
+
+
+# ---- GARMI's transport, open loop: coraplex's GARMI apartment demo in the lobby's world ----
+#
+# coraplex's demo (coraplex/demos/coraplex_garmi_demo, the workshop's garmi_lobby_demo.py):
+# park, carry a bowl to the table, carry a spoon out of a drawer (opened first:
+# OpenDrawerBeforeMoveAndPickUp) to the table. Here all of it planned at once in CRAM's
+# kinematic simulation, in this kernel (giskard in-process: no world kept in step with
+# another process over ROS, which loses updates), in the lobby's apartment, with the
+# lobby's objects at their poses there, GARMI where the lobby has it; the lobby plays it
+# back. GARMI is CRAM's own (semantic_digital_twin.robots.garmi.Garmi, from
+# garmi_description's URDF: the class finds links the lobby's MJCF has not), its joints
+# named as the lobby's.
+
+# the lobby's GARMI's actuators, each the target of one CRAM joint, times a scale (a
+# hand's: 0..255 for 0..0.04 m of each finger, as the Panda's)
+GARMI_CTRL = {**{f"{s}_fr3_joint{i}": [f"{s}_fr3_joint{i}", 1.0] for s in ("left", "right") for i in range(1, 8)},
+              "left_gripper": ["left_fr3_finger_joint1", 255 / 0.04], "right_gripper": ["right_fr3_finger_joint1", 255 / 0.04],
+              "head_pan": ["o1_motor_1", 1.0], "head_tilt": ["o1_motor_2", 1.0], "lift": ["lift_0_lower_joint", 1.0]}
+
+
+def _object_mesh(model, out):
+    """An object of the library as one mesh file (`out`, .stl) in its free body's frame,
+    as MuJoCo has it (its visual meshes, recentred and scaled as MuJoCo does): CRAM's
+    body of it, the same shape where the lobby has it."""
+    import trimesh
+    m = mujoco.MjModel.from_xml_path(ASSETS + model.removeprefix("mjcf_assets/"))
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    free = next(j for j in range(m.njnt) if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE)
+    b = m.jnt_bodyid[free]
+    R0, p0 = d.xmat[b].reshape(3, 3), d.xpos[b]
+    meshes = []
+    for g in range(m.ngeom):
+        if m.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH or m.geom_contype[g] or m.geom_conaffinity[g]:
+            continue  # (the visual meshes: no contacts)
+        k = m.geom_dataid[g]
+        v = m.mesh_vert[m.mesh_vertadr[k]:m.mesh_vertadr[k] + m.mesh_vertnum[k]]
+        f = m.mesh_face[m.mesh_faceadr[k]:m.mesh_faceadr[k] + m.mesh_facenum[k]]
+        R, p = d.geom_xmat[g].reshape(3, 3), d.geom_xpos[g]
+        meshes.append(trimesh.Trimesh(((v @ R.T + p) - p0) @ R0, f, process=False))
+    trimesh.util.concatenate(meshes).export(out)
+    return out
+
+
+def _pose_matrix(pose):
+    x, y, z, w, qx, qy, qz = [float(v) for v in pose]
+    return HomogeneousTransformationMatrix.from_xyz_quaternion(x, y, z, qx, qy, qz, w)
+
+
+def _xy_yaw(M):
+    return [round(float(M[0, 3]), 4), round(float(M[1, 3]), 4), round(math.atan2(M[1, 0], M[0, 0]), 4)]
+
+
+def _cram_env(path, tmp):
+    """The environment at `path` as CRAM is to read it (a copy in `tmp`, the lobby's
+    model unchanged): each drawer (a body with a slide joint whose range goes below 0
+    to 0) with its joint turned the other way (CRAM has a drawer closed at its lower
+    limit) and a handle on its front (a bar 14 cm wide, body <drawer>_handle: CRAM opens a
+    drawer by its handle; the lobby's have none, their fronts are flat)."""
+    import xml.etree.ElementTree as ET
+    m = mujoco.MjModel.from_xml_path(path)
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    tree = ET.parse(path)
+    top = tree.getroot()
+    base = os.path.dirname(os.path.abspath(path))
+    for c in top.iter("compiler"):
+        for k in ("meshdir", "texturedir", "assetdir"):
+            if c.get(k) is not None:
+                c.set(k, os.path.join(base, c.get(k)))
+    bodies = {b.get("name"): b for b in top.iter("body")}
+    for j in range(m.njnt):
+        lo, hi = m.jnt_range[j]
+        if m.jnt_type[j] != mujoco.mjtJoint.mjJNT_SLIDE or not (lo < 0 and abs(hi) < 1e-9):
+            continue
+        b = m.jnt_bodyid[j]
+        name = m.body(b).name
+        el = next(e for e in bodies[name].iter("joint") if e.get("name") == m.joint(j).name)
+        axis = np.array([float(v) for v in (el.get("axis") or "0 0 1").split()])
+        el.set("axis", " ".join(f"{-v:g}" for v in axis))
+        el.set("range", f"0 {-lo:g}")
+        # its front: its collision geoms' farthest along the way it opens (-axis), in its frame
+        R0, p0 = d.xmat[b].reshape(3, 3), d.xpos[b]
+        out = -axis / np.linalg.norm(axis)
+        pts = []
+        for g in range(m.ngeom):
+            if m.geom_bodyid[g] != b or not (m.geom_contype[g] or m.geom_conaffinity[g]):
+                continue
+            c, h = m.geom_aabb[g][:3], m.geom_aabb[g][3:]
+            R = d.geom_xmat[g].reshape(3, 3)
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    for sz in (-1, 1):
+                        pts.append(R0.T @ (d.geom_xpos[g] + R @ (c + h * [sx, sy, sz]) - p0))
+        if not pts:
+            continue
+        pts = np.array(pts)
+        front = pts[np.argmax(pts @ out)] @ out
+        centre = (pts.min(0) + pts.max(0)) / 2
+        at = centre - (centre @ out) * out + (front + 0.025) * out
+        along = np.cross([0, 0, 1.0], out)
+        ET.SubElement(bodies[name], "body", name=f"{name}_handle", pos=" ".join(f"{v:.4f}" for v in at)).append(
+            ET.Element("geom", type="box", size=" ".join(f"{v:.4f}" for v in np.abs(along) * 0.07 + np.abs(out) * 0.012 + [0, 0, 0.01]),
+                       contype="1", conaffinity="1", group="3"))
+    out_path = os.path.join(tmp, os.path.basename(path))
+    tree.write(out_path)
+    return out_path
+
+
+def garmi_world(base, joints, objects, env, drive=(0.1, 0.1)):
+    """garmi_transport's CRAM world: the apartment, the objects, GARMI (as its
+    arguments). Returns (world, robot, kinds)."""
+    import tempfile
+    from semantic_digital_twin.reasoning.world_reasoner import WorldReasoner
+    from semantic_digital_twin.robots.garmi import Garmi
+    from semantic_digital_twin.semantic_annotations.semantic_annotations import Bowl, Drawer, Handle, Spoon
+    from semantic_digital_twin.specifications.connections import Connection6DoFSpecification
+    from semantic_digital_twin.specifications.kinematic_structure_entities import BodySpecification
+    from semantic_digital_twin.specifications.robots import RobotSpecification
+    from semantic_digital_twin.specifications.worlds import WorldSpecification
+    kinds = {"bowl": Bowl, "spoon": Spoon}
+    # (no floor: the base stands on it, its covers a few mm over it, closer than collision
+    # avoidance lets anything be; the apartment's own collision geoms, as the lobby has
+    # them: its floor, ceiling and plants have none)
+    tmp = tempfile.mkdtemp(prefix="lobby_garmi_")
+    world = None
+    for model, x, y, z, yaw in env:
+        ew = WorldSpecification.from_mjcf(_cram_env(ASSETS + model.removeprefix("mjcf_assets/"), tmp)).create_world()
+        if world is None and not (x or y or z or yaw):
+            world = ew
+        else:
+            world = world or MJCFParser.from_xml_string('<mujoco model="lobby"/>').create_world()
+            world.merge_world_at_pose(ew, _tf(x, y, z, yaw))
+    inferred = WorldReasoner(world).infer_semantic_annotations()  # (the drawers, ...)
+    with world.modify_world():
+        world.add_semantic_annotations(inferred)
+    handles = []
+    for drawer in world.get_semantic_annotations_by_type(Drawer):  # (their handles: _cram_env's)
+        if drawer.handle is None and world.is_kinematic_structure_entity_in_world_by_name(f"{drawer.root.name.name}_handle"):
+            drawer.handle = Handle(root=world.get_body_by_name(f"{drawer.root.name.name}_handle"))
+            handles.append(drawer.handle)
+    with world.modify_world():
+        world.add_semantic_annotations(handles)
+    for name, (model, pose, parent, *level) in objects.items():
+        import trimesh
+        p = world.get_body_by_name(parent) if parent else world.root
+        mesh = _object_mesh(model, f"{tmp}/{name}.stl")
+        M = _pose_matrix(pose).to_np()
+        if level and level[0]:  # (level: its heading only, as low as its lowest point is now; see garmi_transport)
+            v = trimesh.load(mesh).vertices
+            low = (v @ M[:3, :3].T + M[:3, 3])[:, 2].min()
+            x_axis = M[:3, 0] if abs(M[2, 0]) < 0.9 else M[:3, 1]
+            yaw = math.atan2(x_axis[1], x_axis[0]) - (0 if abs(M[2, 0]) < 0.9 else math.pi / 2)
+            M = _tf(M[0, 3], M[1, 3], low - v[:, 2].min(), yaw).to_np()
+        parent_T = np.linalg.inv(p.global_pose.to_np()) @ M
+        spec = BodySpecification.mesh(name, mesh,
+                                      parent_T_self=HomogeneousTransformationMatrix(data=parent_T))
+        kinds[name].get_annotation_specification(name, spec, parent_connection_specification=Connection6DoFSpecification()
+                                                 ).spawn(world, parent=p)
+    x, y, yaw = [float(v) for v in base]
+    robot = RobotSpecification(semantic_annotation_type=Garmi, odom_T_robot_start=_tf(x, y, 0, yaw),
+                               drive_translation_velocity_limits=drive[0],
+                               drive_rotation_velocity_limits=drive[1]).spawn(world)
+    with world.modify_world():
+        for j, q in (joints or {}).items():
+            if "finger" in j:
+                continue
+            try:
+                world.state[world.get_connection_by_name(j).raw_dof.id].position = float(q)
+            except Exception:
+                pass  # (a joint CRAM does not know)
+    world.notify_state_change()
+    return world, robot, kinds
+
+
+def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), collision_avoidance=True, stride=2, drive_base=True):
+    """The GARMI demo, open loop: `base` [x, y, yaw] (the lobby's GARMI, its base_link),
+    its `joints` {name: position}, `objects` {name: [model, pose, parent, level]} ("bowl",
+    "spoon"; pose [x, y, z, qw, qx, qy, qz]: its free body's, in the lobby; parent: the
+    body it lies in, e.g. "cabinet_0000_drawer_1": it moves with it, None: the world;
+    level (optional): CRAM is told it lies level, turned only about the vertical as it is,
+    as low as its lowest point is: a spoon settles tilted on its bowl and the end of its
+    handle, some 25 degrees, and CRAM finds no grasp of it so, each of 50 tried in vain),
+    carried to `targets` {name: [x, y, z]} in turn (the bowl first), `env` [[model, x, y,
+    z, yaw]] (the apartment; its drawers found by CRAM's WorldReasoner). drive: the base's
+    speed limits (m/s, rad/s). stride: every how many of CRAM's control steps one is given
+    back. drive_base: the base driven to where it stands for each action (giskard's
+    holonomic base goal, at drive's speeds, collision avoidance on: a path the lobby's
+    base controller can follow); False: put there at once, as CRAM's kinematic
+    executor does by default (its WriteTheOdometryInsteadOfCommandingAPose: the base's
+    path jumps). Returns Reply {ok, actuators, joints, dt, ctrl, base ([x, y, yaw] every dt),
+    objects ({name: [[x, y, z, qw, qx, qy, qz]] every dt}), secs, steps}; the plan failing
+    part way: ok False, error, and what it did till then (as with ok); else {ok: False,
+    error}."""
+    from coraplex.plans.context_extensions import StatementGrounding
+    from coraplex.plans.plan_transformation import PlanRewriting
+    from coraplex.robot_plans.actions.composite.transporting import TransportAction
+    from coraplex.robot_plans.plan_transformations import OpenDrawerBeforeMoveAndPickUp
+    t0 = time.time()
+    try:
+        world, robot, kinds = garmi_world(base, joints, objects, env, drive)
+        right = robot.get_right_arm_if_specified()
+        kw = {}
+        if drive_base:
+            from coraplex.robot_plans.plan_transformations import WriteTheOdometryInsteadOfDriving
+            ex0 = KinematicallySimulatedPlanExecutor  # (its adaptations, but the one writing the odometry)
+            kw["plan_adaptations"] = [a for a in ex0.__dataclass_fields__["plan_adaptations"].default_factory()
+                                      if not isinstance(a, WriteTheOdometryInsteadOfDriving)]
+        ex = KinematicallySimulatedPlanExecutor(StatechartContext.with_extensions(world, [
+            RobotAccess(robot=robot), StatementGrounding(), PlanRewriting(transformations=[OpenDrawerBeforeMoveAndPickUp()])]),
+            collision_avoidance=collision_avoidance, **kw)
+        nodes = [ParkArmsAction(arms=robot.all_arms)]
+        for name in objects:
+            [thing] = [a for a in world.get_semantic_annotations_by_type(kinds[name]) if a.root.name.name == name]
+            nodes.append(TransportAction.from_graspable_by_closest_grasps(
+                thing, Pose(position=Point3(*[float(v) for v in targets[name]], reference_frame=world.root),
+                            reference_frame=world.root), right, ex.context))
+        acts = list(GARMI_CTRL)
+        dofs = [world.get_connection_by_name(GARMI_CTRL[a][0]).raw_dof.id for a in acts]
+        scale = [GARMI_CTRL[a][1] for a in acts]
+        bodies = {n: world.get_body_by_name(n) for n in objects}
+        ctrl, base_t, obj_t = [], [], {n: [] for n in objects}
+
+        def sample():
+            ctrl.append([round(float(world.state[d].position) * k, 5) for d, k in zip(dofs, scale)])
+            base_t.append(_xy_yaw(robot.root.global_pose.to_np()))
+            for n, b in bodies.items():
+                M = b.global_pose.to_np()
+                obj_t[n].append([round(float(v), 4) for v in (*M[:3, 3], *_mat_to_quat(M[:3, :3]))])
+        sample()
+        tick = ex.tick
+
+        def ticked(*a, **kw):
+            out = tick(*a, **kw)
+            sample()
+            return out
+        ex.tick = ticked
+        failed = None
+        try:
+            sc = Statechart(context=ex.context)
+            sc.add_node(Sequence(nodes=nodes))
+            ex.compile(sc)
+            ex.execute()
+        except Exception as e:  # (what it did till then is given back too: it can be played back)
+            failed = _failed(e)
+        finally:
+            dt = float(ex.time) / max(1, len(ctrl) - 1) if getattr(ex, "time", None) else DT
+            ex.close()
+        sample()
+        k = max(1, int(stride))
+        out = Reply(ok=failed is None, actuators=acts, joints=[GARMI_CTRL[a] for a in acts], dt=round(dt * k, 4),
+                    ctrl=ctrl[::k], base=base_t[::k], objects={n: v[::k] for n, v in obj_t.items()}, steps=len(ctrl[::k]),
+                    secs=round(time.time() - t0, 2))
+        if failed is not None:
+            out.update(error=failed["error"], where=failed["where"])
+        return out
     except Exception as e:
         return _failed(e)
