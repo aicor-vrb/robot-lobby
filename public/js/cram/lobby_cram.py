@@ -43,10 +43,12 @@ from semantic_digital_twin.world_description.world_entity import Body
 from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Point3, Pose, Vector3
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import KinematicallySimulatedPlanExecutor
+from coraplex.robot_plans.mixins import HasApproachesGraspPoses
 from coraplex.robot_plans.actions.core.pick_up import PickUpAction
 from coraplex.robot_plans.actions.core.placing import PlaceAction
-from coraplex.robot_plans.actions.core.robot_body import ParkArmsAction
+from coraplex.robot_plans.actions.core.robot_body import MoveManipulatorAction, ParkArmsAction
 from cramph.composites import Sequence
+from giskardpy.motion_statechart.tasks.cartesian_tasks import CartesianPosition
 from cramph.context import StatechartContext
 from cramph.statechart import Statechart
 
@@ -66,6 +68,40 @@ def _capsules_as_cylinders(parse_geom):
 
 if not getattr(MJCFParser.parse_geom, "lobby", False):
     MJCFParser.parse_geom = _capsules_as_cylinders(MJCFParser.parse_geom)
+
+# CRAM's retreat pose (where a pick lifts the TCP to, and a place comes down from) is the grasp
+# point lifted, turned as the TCP: the TCP is sent where the fingers meet, not where it is. A
+# gripper whose fingers meet off its TCP (the SO-ARM101's, at its fixed jaw, 2.7 cm off) moves
+# the object that much aside as it lifts it, and an arm of 5 joints cannot get there at all
+# turned some ways (level, its jaws closing across). Here: the TCP's goal, lifted.
+def _retreat_from_the_tool(retreat_pose):
+    def retreat(self, reference_T_grasp, tool_goal):
+        target = reference_T_grasp.reference_frame
+        world = target._world
+        world_T_tool = world.transform(tool_goal, world.root).to_np()
+        world_T_tool[2, 3] += self.retreat_distance
+        lifted = HomogeneousTransformationMatrix.from_xyz_quaternion(
+            *world_T_tool[:3, 3], 0.0, 0.0, 0.0, 1.0, reference_frame=world.root)
+        return Pose(world.transform(lifted.position, target), tool_goal.quaternion, reference_frame=target)
+    retreat.original = retreat_pose
+    return retreat
+
+
+_r = HasApproachesGraspPoses._retreat_pose  # (this file run again: patched anew, from CRAM's own)
+HasApproachesGraspPoses._retreat_pose = _retreat_from_the_tool(getattr(_r, "original", _r))
+
+
+# A place that does not mind how the TCP is turned: each of its TCP goals (over the target,
+# down onto it, held there while the gripper opens, drawn back) only where the TCP is
+# (giskard's CartesianPosition), the wrist turned however the arm gets there (an arm of 5
+# joints: some way it can). Where the TCP goes is still worked out from the object as the
+# place's target_location turns it, so the object ends up off its target by about as far as
+# its grasp point is from the TCP (Panda: 0; SO-ARM101: 2.7 cm), turned however it was let go.
+@dataclass(eq=False, repr=False, kw_only=True)
+class PlaceAnyTurn(PlaceAction):
+    def _reach_target(self, target, root, tip):
+        return CartesianPosition(root_link=root, tip_link=tip, goal_point=target.position,
+                                 threshold=self.position_threshold)
 
 DT = 0.05  # s: the kinematic executor's control step, if it does not say
 
@@ -114,6 +150,10 @@ ROBOTS = {
         "max_velocity": 1.0,
         # (pointing down, its TCP gets no higher than some 9 cm: the wrist's limit)
         "tuning": {"approach_clearance": 0.03, "retreat_distance": 0.04},
+        # its pan's axis (m, x, y in the base's frame; the joint shoulder_pan), and, pointing level, its TCP's
+        # line passes this far (m) beside that axis, towards the closing axis (its links are beside it):
+        # Scene.tcp_goal_turn's "out"
+        "pan_axis": [0.0388353, 0.0], "aside": 0.017,
     },
 }
 # aicor's: menagerie's with a stiffer hand (the same ctrl) and Franka's ready pose as home
@@ -651,11 +691,62 @@ class Scene:
     def obj_in_lobby(self, o):
         return [round(float(v), 4) for v in self.body[o].global_pose.to_np()[:3, 3]]
 
-    def node(self, robot, action, obj=None, target=None, grasp_height=None, tuning=None):
+    def tcp_goal_turn(self, robot, obj, target, tcp):
+        """The turn (3x3, the world's frame) of object `obj` put at `target` that has
+        the TCP holding it as `tcp` says: [approach, closing], each a direction in the
+        robot's base frame ([x, y, z]), or approach "out" (level, from the base towards
+        the target) and closing "side" (level, across that: to the base's left), "up",
+        "down"; "-side" etc.: the other way."""
+        _, (bx, by, bz, byaw) = self.robots[robot]
+        c, s = math.cos(byaw), math.sin(byaw)
+        Rb = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
+        S = self.S[robot]
+        px, py = S.get("pan_axis", [0.0, 0.0])
+        bx, by = bx + c * px - s * py, by + s * px + c * py  # ("out": from the pan's axis)
+        ia, ik = "xyz".index(S["approach"]), "xyz".index(S["closing"])
+        ee, body = self.r[robot].arm.end_effector, self.body[obj]
+        # where a place puts the TCP, from the object (CRAM's: its grasp of it, the point the fingers meet when
+        # closed on it; held against a fixed jaw, that is not where the TCP is now)
+        obj_T_tool = self.world.transform(ee.tool_frame_goal_for_grasp(ee.held_body_T_grasp), body).to_np()
+        p_tool = np.array([float(v) for v in target[:3]])  # (the TCP's place there: first guess, the target)
+        side = 0.0  # (how much the closing axis is towards the left of "out", level, the last time round)
+        for _ in range(8):  # "out": towards the TCP itself (an arm of 5 joints points it only along a line through
+            r = np.array([p_tool[0] - bx, p_tool[1] - by])  # its base's axis, or ROBOTS' aside beside it; the TCP,
+            phi = math.atan2(r[1], r[0])  # held against a fixed jaw, is beside the object's centre)
+            phi -= math.asin(max(-1.0, min(1.0, S.get("aside", 0.0) * side / (np.linalg.norm(r) or 1))))
+            out = np.array([math.cos(phi), math.sin(phi), 0.0])
+
+            def vec(v):
+                if isinstance(v, str) and v.startswith("-"):  # (the other way: "-side", the base's right)
+                    return -vec(v[1:])
+                if isinstance(v, str):
+                    return {"out": out, "side": np.cross([0, 0, 1.0], out), "up": np.array([0, 0, 1.0]),
+                            "down": np.array([0, 0, -1.0])}[v]
+                return Rb @ np.array(v, float)
+            a, k = vec(tcp[0]), vec(tcp[1])
+            a = a / np.linalg.norm(a)
+            k = k - a * (k @ a)
+            k = k / np.linalg.norm(k)
+            R = np.zeros((3, 3))
+            R[:, ia], R[:, ik] = a, k
+            i3 = 3 - ia - ik  # (the third axis: right handed)
+            R[:, i3] = np.cross(R[:, (i3 + 1) % 3], R[:, (i3 + 2) % 3])
+            R_obj = R @ obj_T_tool[:3, :3].T
+            p_tool = np.array([float(v) for v in target[:3]]) + R_obj @ obj_T_tool[:3, 3]
+            side = float(k @ np.cross([0, 0, 1.0], out))
+        return R_obj, R, p_tool  # (the object turned so: the TCP holding it turned as asked; the TCP's turn, place)
+
+    def node(self, robot, action, obj=None, target=None, grasp_height=None, tuning=None, params=None, tcp=None):
         r, S = self.r[robot], self.S[robot]
-        tuning = {**S.get("tuning", {}), **(tuning or {})}
+
+        def kwargs(cls, strict=True):  # ROBOTS' tuning, then the call's (of them, cls's own), then params (all cls's own)
+            own = {f.name for f in dataclasses.fields(cls) if f.init}
+            bad = sorted(set(params or {}) - own)
+            if bad and strict:
+                raise TypeError(f"{cls.__name__} has no parameter {', '.join(bad)} (it has: {', '.join(sorted(own))})")
+            return {k: v for k, v in {**S.get("tuning", {}), **(tuning or {}), **(params or {})}.items() if k in own}
         if action == "park":
-            return ParkArmsAction(arms=r.all_arms)
+            return ParkArmsAction(**{**kwargs(ParkArmsAction), "arms": r.all_arms})
         if action == "pick":
             piece = self.piece[obj]
             if grasp_height is not None:
@@ -667,13 +758,33 @@ class Scene:
                 rf = g.grasp_pose.reference_frame
                 g = dataclasses.replace(g, grasp_pose=Pose(position=Point3(*M[:3, 3], reference_frame=rf),
                                                            orientation=g.grasp_pose.orientation, reference_frame=rf))
-            return PickUpAction(grasp=g, arm=r.arm, **tuning)
+            return PickUpAction(**{**kwargs(PickUpAction), "grasp": g, "arm": r.arm})
         if action == "place":
-            # (turned as the robot's base is: in Task's world, the base's frame, no turn)
+            # (turned as the robot's base is: in Task's world, the base's frame, no turn; tcp: so the TCP is so)
             yaw = self.robots[robot][1][3]
-            goal = HomogeneousTransformationMatrix.from_xyz_rpy(*[float(v) for v in target[:3]], 0.0, 0.0, yaw,
-                                                                reference_frame=self.world.root).pose
-            return PlaceAction(object_designator=self.piece[obj], target_location=goal, **tuning)
+            via = None
+            if tcp == "any":  # (any turn: PlaceAnyTurn; where the TCP goes: as if the object were turned as the base is)
+                goal = HomogeneousTransformationMatrix.from_xyz_rpy(*[float(v) for v in target[:3]], 0.0, 0.0, yaw,
+                                                                    reference_frame=self.world.root).pose
+                return PlaceAnyTurn(**{**kwargs(PlaceAction), "object_designator": self.piece[obj], "target_location": goal})
+            if tcp:
+                R, Rt, p_tool = self.tcp_goal_turn(robot, obj, target, tcp)
+                w_, x_, y_, z_ = _mat_to_quat(R)
+                goal = HomogeneousTransformationMatrix.from_xyz_quaternion(*[float(v) for v in target[:3]], x_, y_, z_, w_,
+                                                                           reference_frame=self.world.root).pose
+                if len(tcp) > 2 and tcp[2]:  # via: [back, up] (m): the TCP turned so first, that far back along its
+                    a = Rt[:, "xyz".index(S["approach"])]  # approach from its place there, and up (on the line it can be on)
+                    p = p_tool - a * tcp[2][0] + np.array([0, 0, tcp[2][1]])
+                    w_, x_, y_, z_ = _mat_to_quat(Rt)
+                    via = MoveManipulatorAction(**{**kwargs(MoveManipulatorAction, False), "end_effector": r.arm.end_effector,
+                                                   "allow_gripper_collision": False,
+                                                   "target_pose": HomogeneousTransformationMatrix.from_xyz_quaternion(
+                                                       *p, x_, y_, z_, w_, reference_frame=self.world.root).pose})
+            else:
+                goal = HomogeneousTransformationMatrix.from_xyz_rpy(*[float(v) for v in target[:3]], 0.0, 0.0, yaw,
+                                                                    reference_frame=self.world.root).pose
+            place = PlaceAction(**{**kwargs(PlaceAction), "object_designator": self.piece[obj], "target_location": goal})
+            return [via, place] if via else place
         raise ValueError(f"no action {action} (park, pick, place)")
 
     def run(self, robot, nodes):
@@ -715,6 +826,10 @@ class Scene:
 SCENE = None  # scene_start()'s, for scene_act()
 
 
+def _listed(n):
+    return n if isinstance(n, list) else [n]
+
+
 def scene_start(robots, joints, objects, poses, env=()):
     """CRAM's world for scene_act(): `robots` {name: [model, x, y, z, yaw]} (each a
     model of ROBOTS, its base's pose in the lobby), their `joints` {name: {joint:
@@ -731,7 +846,8 @@ def scene_start(robots, joints, objects, poses, env=()):
         return _failed(e)
 
 
-def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, grasp_height=None, tuning=None):
+def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, grasp_height=None, tuning=None, params=None,
+              tcp=None):
     """One action of robot `robot`, as act()'s: 'park', 'pick' (object `obj`, its
     grasp `grasp_height` m over its bottom) or 'place' (`obj` at `target`), planned
     from the lobby's state: every robot's joints {name: {joint: position}}, the
@@ -739,7 +855,13 @@ def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, gr
     (None: as CRAM has it). CRAM's world holding it while the lobby's robot does not:
     built anew from the lobby's state. tuning: PickUpAction's and PlaceAction's
     parameters over ROBOTS' (e.g. {"retreat_distance": 0.2}: lifted 20 cm, clear of
-    the other robot). Returns act()'s Reply (obj: where CRAM has
+    the other robot; each action takes those it has), params: this action's own
+    (PickUpAction's, PlaceAction's, ParkArmsAction's fields, e.g. {"lift_linear_velocity":
+    0.05}; over tuning; one it does not have: an error). tcp: a place's, how the TCP
+    holding the object is turned there (Scene.tcp_goal_turn: e.g. ["out", "side"]: level,
+    pointing away from the base, the jaws closing across; "any": however the arm gets
+    there, only the TCP's position a goal (PlaceAnyTurn); none: as it held it, the
+    object turned as the base is). Returns act()'s Reply (obj: where CRAM has
     `obj` after it)."""
     t0 = time.time()
     if SCENE is None:
@@ -749,7 +871,7 @@ def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, gr
         if rebuilt:
             SCENE.build(joints, poses)
         SCENE.sync(joints, poses, robot)
-        acts, ctrl, dt = SCENE.run(robot, [SCENE.node(robot, action, obj, target, grasp_height, tuning)])
+        acts, ctrl, dt = SCENE.run(robot, [*_listed(SCENE.node(robot, action, obj, target, grasp_height, tuning, params, tcp))])
         S = SCENE.S[robot]
         return Reply(ok=True, actuators=acts, joints=[S["ctrl"][a] for a in acts], dt=dt, ctrl=ctrl,
                      gripper=SCENE.gripper(robot, acts), held=bool(obj) and SCENE.holder(obj) == robot,

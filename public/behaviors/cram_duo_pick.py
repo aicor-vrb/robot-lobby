@@ -22,11 +22,16 @@ TOP = 0.725                  # its top (m): the arms and the cube on it
 # the Panda at the table's -x side reaching towards +x, the SO-ARM101 at its +x side towards -x (turned
 # by pi: its forward is the world's -x, its left the world's -y); the cube and the places are set from
 # their bases, so they move along when a base is moved
-PANDA_AT = (-0.24, 0.0)
+TABLE2_AT = (-0.8, 0.0)      # a second table, the Panda's, beside the first (at the origin)
+PANDA_AT = (-0.6, 0.0)
 SO101_AT = (0.38, 0.0)
 START = (SO101_AT[0] - 0.2, SO101_AT[1] - 0.15)  # the cube's at first: 20 cm before the SO-ARM101, 15 cm to its left
-THINGS = [(TABLE, 0.0, 0.0, 0.0), (PANDA, *PANDA_AT, 0.0, TOP), (ARM, *SO101_AT, math.pi, TOP), (CUBE, *START, 0.0, TOP)]
-HANDOFF = (SO101_AT[0] - 0.2, SO101_AT[1] + 0.15, TOP + 0.025)   # where the SO-ARM101 puts the cube's centre (m, in the world)
+THINGS = [(TABLE, 0.0, 0.0, 0.0), (TABLE, *TABLE2_AT, 0.0), (PANDA, *PANDA_AT, 0.0, TOP), (ARM, *SO101_AT, math.pi, TOP), (CUBE, *START, 0.0, TOP)]
+# where the SO-ARM101 puts the cube's centre (m, in the world): 30 cm straight before it, its TCP turned
+# however it gets there (HANDOFF_TCP: lobby_cram.scene_act's tcp, "any": only where the TCP is a goal;
+# e.g. ["out", "-side", [0.05, 0.1]]: level, pointing away, only 36 to 40 cm away)
+HANDOFF = (SO101_AT[0] - 0.3, SO101_AT[1], TOP + 0.025)
+HANDOFF_TCP = "any"
 TARGET = (*START, TOP + 0.025)  # where the Panda puts it: back where it started, for the SO-ARM101 to take again
 # each arm's: grasp_height (m over the cube's bottom: CRAM's ShapeSortingPiece, see cram_panda_pick.py and
 # cram_so101_pick.py), fingers_still (its fingers moving less than this in a tick: still; m, a jaw: rad) and
@@ -80,7 +85,7 @@ class Ready(py_trees.behaviour.Behaviour):
     (their joints are CRAM's)."""
 
     def update(self):
-        plan["table"], plan["panda"], plan["so101"], plan["cube"] = spawn.names
+        plan["table"], plan["table2"], plan["panda"], plan["so101"], plan["cube"] = spawn.names
         ph = lobby.physics()
         want = dict(noslip_iterations=NOSLIP, cone=CONE, **({"stateHz": SYNC} if lobby.networked() else {}))
         if any(ph.get(k) != v for k, v in want.items()):
@@ -95,21 +100,24 @@ class Ready(py_trees.behaviour.Behaviour):
 
 
 def start_cell():
-    """CRAM's world from the lobby's: both arms at their bases, the cube, the table."""
-    t = lobby.pose(plan["table"])
+    """CRAM's world from the lobby's: both arms at their bases, the cube, the tables."""
+    tables = [lobby.pose(plan[t]) for t in ("table", "table2")]
     robots = {who: [model, (p := lobby.pose(plan[who]))["x"], p["y"], TOP, p["yaw"]] for who, model in (("panda", PANDA), ("so101", ARM))}
     return lobby.cram_call("scene_start", robots, all_joints(), {"cube": CUBE}, {"cube": cube()},
-                           env=[[TABLE, t["x"], t["y"], 0.0, t["yaw"]]])
+                           env=[[TABLE, t["x"], t["y"], 0.0, t["yaw"]] for t in tables])
 
 
 class Act(py_trees.behaviour.Behaviour):
     """One action of arm `who` ("panda", "so101") by CRAM: planned from the
     lobby's state once the cube is at rest, played back, watched while it
-    plays, its outcome checked."""
+    plays, its outcome checked. params: CRAM's action's own parameters
+    (PickUpAction's, PlaceAction's, e.g. lift_linear_velocity=0.05), over
+    ARMS' tuning; tcp: a place's, how the TCP is turned there
+    (lobby_cram.scene_act's)."""
 
-    def __init__(self, who, action, target=None):
+    def __init__(self, who, action, target=None, tcp=None, **params):
         super().__init__(f"{who} {action}")
-        self.who, self.action, self.target = who, action, target
+        self.who, self.action, self.target, self.tcp, self.params = who, action, target, tcp, params
 
     def initialise(self):
         self.job = self.traj = None
@@ -132,7 +140,8 @@ class Act(py_trees.behaviour.Behaviour):
             self.held, self.cube0 = held(self.who), c
             self.job = lobby.cram_run(lobby.cram_call("scene_act", self.who, self.action, all_joints(), {"cube": c}, obj="cube",
                                                       held=self.held, target=self.target and list(self.target),
-                                                      grasp_height=ARMS[self.who]["grasp_height"], tuning=ARMS[self.who]["tuning"]))
+                                                      grasp_height=ARMS[self.who]["grasp_height"], tuning=ARMS[self.who]["tuning"], params=self.params,
+                                                      tcp=self.tcp))
             self.feedback_message = "planning"
             return Status.RUNNING
         if self.traj is None:  # waiting for CRAM's plan
@@ -231,14 +240,17 @@ class Act(py_trees.behaviour.Behaviour):
 
 
 
-def transport(who, target):
+def transport(who, target, pick=None, place=None):
     """`who` picks the cube up (again if it fails, parked first) and puts it at
-    `target` (all of it again if that fails), then parks."""
-    pick = py_trees.composites.Sequence(f"{who}: park, pick", memory=True, children=[Act(who, "park"), Act(who, "pick")])
+    `target` (all of it again if that fails), then parks. pick, place: Act's
+    parameters for this one ({name: value}: CRAM's PickUpAction's and
+    PlaceAction's, a place's tcp)."""
+    pick_params, place_params = pick or {}, place or {}
+    pick = py_trees.composites.Sequence(f"{who}: park, pick", memory=True, children=[Act(who, "park"), Act(who, "pick", **pick_params)])
     return py_trees.composites.Sequence(f"{who} to {target[:2]}", memory=True, children=[
         py_trees.decorators.Retry(f"{who}: pick and place", py_trees.composites.Sequence(f"{who}: transport", memory=True, children=[
             py_trees.decorators.Retry(f"{who}: pick, again if it fails", pick, TRIES),
-            Act(who, "place", target),
+            Act(who, "place", target, **place_params),
         ]), TRIES),
         Act(who, "park"),
     ])
@@ -253,7 +265,7 @@ root = py_trees.composites.Sequence("Hand over by CRAM", memory=True, children=[
     Act("panda", "park"),
     # round and round, till a transport fails all its tries (or the tree is stopped)
     py_trees.decorators.Repeat("for ever", py_trees.composites.Sequence("round", memory=True, children=[
-        transport("so101", HANDOFF),
+        transport("so101", HANDOFF, place={"tcp": HANDOFF_TCP}),
         transport("panda", TARGET),
     ]), num_success=-1),
 ])
