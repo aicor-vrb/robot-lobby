@@ -1023,17 +1023,14 @@ def garmi_world(base, joints, objects, env, drive=(0.1, 0.1)):
             handles.append(drawer.handle)
     with world.modify_world():
         world.add_semantic_annotations(handles)
+    import trimesh
+    levels = {}  # {name: its mesh's vertices}: the objects told level (_object_pose)
     for name, (model, pose, parent, *level) in objects.items():
-        import trimesh
         p = world.get_body_by_name(parent) if parent else world.root
         mesh = _object_mesh(model, f"{tmp}/{name}.stl")
-        M = _pose_matrix(pose).to_np()
-        if level and level[0]:  # (level: its heading only, as low as its lowest point is now; see garmi_transport)
-            v = trimesh.load(mesh).vertices
-            low = (v @ M[:3, :3].T + M[:3, 3])[:, 2].min()
-            x_axis = M[:3, 0] if abs(M[2, 0]) < 0.9 else M[:3, 1]
-            yaw = math.atan2(x_axis[1], x_axis[0]) - (0 if abs(M[2, 0]) < 0.9 else math.pi / 2)
-            M = _tf(M[0, 3], M[1, 3], low - v[:, 2].min(), yaw).to_np()
+        if level and level[0]:
+            levels[name] = trimesh.load(mesh).vertices
+        M = _object_pose(pose, levels.get(name))
         parent_T = np.linalg.inv(p.global_pose.to_np()) @ M
         spec = BodySpecification.mesh(name, mesh,
                                       parent_T_self=HomogeneousTransformationMatrix(data=parent_T))
@@ -1043,16 +1040,129 @@ def garmi_world(base, joints, objects, env, drive=(0.1, 0.1)):
     robot = RobotSpecification(semantic_annotation_type=Garmi, odom_T_robot_start=_tf(x, y, 0, yaw),
                                drive_translation_velocity_limits=drive[0],
                                drive_rotation_velocity_limits=drive[1]).spawn(world)
+    _garmi_sync(world, robot, None, joints)
+    world._lobby_levels = levels
+    return world, robot, kinds
+
+
+def _object_pose(pose, level=None):
+    """The 4x4 of an object's free body at `pose` (the lobby's [x, y, z, qw, qx, qy, qz]); `level`:
+    its mesh's vertices, the object told level (turned only about the vertical as it is, as
+    low as its lowest point is)."""
+    M = _pose_matrix(pose).to_np()
+    if level is not None:
+        low = (level @ M[:3, :3].T + M[:3, 3])[:, 2].min()
+        x_axis = M[:3, 0] if abs(M[2, 0]) < 0.9 else M[:3, 1]
+        yaw = math.atan2(x_axis[1], x_axis[0]) - (0 if abs(M[2, 0]) < 0.9 else math.pi / 2)
+        M = _tf(M[0, 3], M[1, 3], low - level[:, 2].min(), yaw).to_np()
+    return M
+
+
+SYNC_TOL = (0.10, 0.15, 0.05)  # m, rad (the base's), rad (a joint's): the lobby's state taken only this far off CRAM's
+
+
+def _garmi_sync(world, robot, base, joints, poses=None, tol=(0.0, 0.0, 0.0)):
+    """The lobby's state in CRAM's world: GARMI's base at `base` [x, y, yaw] (None: as it is),
+    its `joints` {name: position} (not the fingers': CRAM's are what it commands), and the
+    objects at `poses` {name: pose} that lie free (on the world, not held, not in a drawer:
+    those stay where CRAM has them). tol: the base's (m, rad) and a joint's (rad) state is
+    taken only when it is farther than this from CRAM's (closer, CRAM's own is kept: the
+    lobby's base stops some cm off its goal, and an arm reaching into a drawer would be
+    put into the counter by so much). Returns {base: taken, joints: how many taken}."""
+    out = {"base": False, "joints": 0}
+    if base is not None:
+        x, y, yaw = [float(v) for v in base]
+        cx, cy, cyaw = _xy_yaw(robot.root.global_pose.to_np())
+        if math.hypot(x - cx, y - cy) > tol[0] or abs(math.atan2(math.sin(yaw - cyaw), math.cos(yaw - cyaw))) > tol[1]:
+            robot.root.parent_connection.origin = _tf(x, y, 0, yaw)  # (odom: the world's origin)
+            out["base"] = True
     with world.modify_world():
         for j, q in (joints or {}).items():
             if "finger" in j:
                 continue
             try:
-                world.state[world.get_connection_by_name(j).raw_dof.id].position = float(q)
+                dof = world.get_connection_by_name(j).raw_dof.id
             except Exception:
-                pass  # (a joint CRAM does not know)
+                continue  # (a joint CRAM does not know)
+            if abs(float(world.state[dof].position) - float(q)) > tol[2]:
+                world.state[dof].position = float(q)
+                out["joints"] += 1
     world.notify_state_change()
-    return world, robot, kinds
+    for name, pose in (poses or {}).items():
+        if not world.is_kinematic_structure_entity_in_world_by_name(name):
+            continue
+        body = world.get_body_by_name(name)
+        if body.parent_connection.parent is not world.root:
+            continue
+        M = _object_pose(pose, getattr(world, "_lobby_levels", {}).get(name))
+        with world.modify_world():
+            body.parent_connection.origin = HomogeneousTransformationMatrix(data=M, reference_frame=world.root)
+    return out
+
+
+def _garmi_context(world, robot):
+    from coraplex.plans.context_extensions import StatementGrounding
+    from coraplex.plans.plan_transformation import PlanRewriting
+    from coraplex.robot_plans.plan_transformations import OpenDrawerBeforeMoveAndPickUp
+    return StatechartContext.with_extensions(world, [
+        RobotAccess(robot=robot), StatementGrounding(), PlanRewriting(transformations=[OpenDrawerBeforeMoveAndPickUp()])])
+
+
+def _garmi_run(world, robot, make_nodes, objects, collision_avoidance=True, stride=2, drive_base=True):
+    """Runs the nodes `make_nodes(context)` gives in CRAM's kinematic simulation of
+    `world`: the lobby's GARMI's actuators' targets, its base's pose and the `objects`'
+    poses after every control step. drive_base: the base driven (giskard's holonomic
+    goal, collision avoidance on) to where an action stands, not put there at once (the
+    kinematic executor's default, WriteTheOdometryInsteadOfCommandingAPose: a path that
+    jumps). Returns a Reply as garmi_transport's."""
+    t0 = time.time()
+    kw = {}
+    if drive_base:
+        from coraplex.robot_plans.plan_transformations import WriteTheOdometryInsteadOfDriving
+        ex0 = KinematicallySimulatedPlanExecutor  # (its adaptations, but the one writing the odometry)
+        kw["plan_adaptations"] = [a for a in ex0.__dataclass_fields__["plan_adaptations"].default_factory()
+                                  if not isinstance(a, WriteTheOdometryInsteadOfDriving)]
+    ex = KinematicallySimulatedPlanExecutor(_garmi_context(world, robot), collision_avoidance=collision_avoidance, **kw)
+    nodes = make_nodes(ex.context)
+    acts = list(GARMI_CTRL)
+    dofs = [world.get_connection_by_name(GARMI_CTRL[a][0]).raw_dof.id for a in acts]
+    scale = [GARMI_CTRL[a][1] for a in acts]
+    bodies = {n: world.get_body_by_name(n) for n in objects}
+    ctrl, base_t, obj_t = [], [], {n: [] for n in objects}
+
+    def sample():
+        ctrl.append([round(float(world.state[d].position) * k, 5) for d, k in zip(dofs, scale)])
+        base_t.append(_xy_yaw(robot.root.global_pose.to_np()))
+        for n, b in bodies.items():
+            M = b.global_pose.to_np()
+            obj_t[n].append([round(float(v), 4) for v in (*M[:3, 3], *_mat_to_quat(M[:3, :3]))])
+    sample()
+    tick = ex.tick
+
+    def ticked(*a, **kw):
+        out = tick(*a, **kw)
+        sample()
+        return out
+    ex.tick = ticked
+    failed = None
+    try:
+        sc = Statechart(context=ex.context)
+        sc.add_node(Sequence(nodes=nodes))
+        ex.compile(sc)
+        ex.execute()
+    except Exception as e:  # (what it did till then is given back too: it can be played back)
+        failed = _failed(e)
+    finally:
+        dt = float(ex.time) / max(1, len(ctrl) - 1) if getattr(ex, "time", None) else DT
+        ex.close()
+    sample()
+    k = max(1, int(stride))
+    out = Reply(ok=failed is None, actuators=acts, joints=[GARMI_CTRL[a] for a in acts], dt=round(dt * k, 4),
+                ctrl=ctrl[::k], base=base_t[::k], objects={n: v[::k] for n, v in obj_t.items()}, steps=len(ctrl[::k]),
+                secs=round(time.time() - t0, 2))
+    if failed is not None:
+        out.update(error=failed["error"], where=failed["where"])
+    return out
 
 
 def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), collision_avoidance=True, stride=2, drive_base=True):
@@ -1082,59 +1192,84 @@ def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), colli
     try:
         world, robot, kinds = garmi_world(base, joints, objects, env, drive)
         right = robot.get_right_arm_if_specified()
-        kw = {}
-        if drive_base:
-            from coraplex.robot_plans.plan_transformations import WriteTheOdometryInsteadOfDriving
-            ex0 = KinematicallySimulatedPlanExecutor  # (its adaptations, but the one writing the odometry)
-            kw["plan_adaptations"] = [a for a in ex0.__dataclass_fields__["plan_adaptations"].default_factory()
-                                      if not isinstance(a, WriteTheOdometryInsteadOfDriving)]
-        ex = KinematicallySimulatedPlanExecutor(StatechartContext.with_extensions(world, [
-            RobotAccess(robot=robot), StatementGrounding(), PlanRewriting(transformations=[OpenDrawerBeforeMoveAndPickUp()])]),
-            collision_avoidance=collision_avoidance, **kw)
-        nodes = [ParkArmsAction(arms=robot.all_arms)]
-        for name in objects:
-            [thing] = [a for a in world.get_semantic_annotations_by_type(kinds[name]) if a.root.name.name == name]
-            nodes.append(TransportAction.from_graspable_by_closest_grasps(
-                thing, Pose(position=Point3(*[float(v) for v in targets[name]], reference_frame=world.root),
-                            reference_frame=world.root), right, ex.context))
-        acts = list(GARMI_CTRL)
-        dofs = [world.get_connection_by_name(GARMI_CTRL[a][0]).raw_dof.id for a in acts]
-        scale = [GARMI_CTRL[a][1] for a in acts]
-        bodies = {n: world.get_body_by_name(n) for n in objects}
-        ctrl, base_t, obj_t = [], [], {n: [] for n in objects}
 
-        def sample():
-            ctrl.append([round(float(world.state[d].position) * k, 5) for d, k in zip(dofs, scale)])
-            base_t.append(_xy_yaw(robot.root.global_pose.to_np()))
-            for n, b in bodies.items():
-                M = b.global_pose.to_np()
-                obj_t[n].append([round(float(v), 4) for v in (*M[:3, 3], *_mat_to_quat(M[:3, :3]))])
-        sample()
-        tick = ex.tick
-
-        def ticked(*a, **kw):
-            out = tick(*a, **kw)
-            sample()
+        def nodes(context):
+            out = [ParkArmsAction(arms=robot.all_arms)]
+            for name in objects:
+                [thing] = [a for a in world.get_semantic_annotations_by_type(kinds[name]) if a.root.name.name == name]
+                out.append(TransportAction.from_graspable_by_closest_grasps(
+                    thing, Pose(position=Point3(*[float(v) for v in targets[name]], reference_frame=world.root),
+                                reference_frame=world.root), right, context))
             return out
-        ex.tick = ticked
-        failed = None
-        try:
-            sc = Statechart(context=ex.context)
-            sc.add_node(Sequence(nodes=nodes))
-            ex.compile(sc)
-            ex.execute()
-        except Exception as e:  # (what it did till then is given back too: it can be played back)
-            failed = _failed(e)
-        finally:
-            dt = float(ex.time) / max(1, len(ctrl) - 1) if getattr(ex, "time", None) else DT
-            ex.close()
-        sample()
-        k = max(1, int(stride))
-        out = Reply(ok=failed is None, actuators=acts, joints=[GARMI_CTRL[a] for a in acts], dt=round(dt * k, 4),
-                    ctrl=ctrl[::k], base=base_t[::k], objects={n: v[::k] for n, v in obj_t.items()}, steps=len(ctrl[::k]),
-                    secs=round(time.time() - t0, 2))
-        if failed is not None:
-            out.update(error=failed["error"], where=failed["where"])
+        out = _garmi_run(world, robot, nodes, list(objects), collision_avoidance, stride, drive_base)
+        out["secs"] = round(time.time() - t0, 2)
+        return out
+    except Exception as e:
+        return _failed(e)
+
+
+# One step at a time: garmi_start once (CRAM's world, kept), then garmi_act per step, each
+# planned from the lobby's state of that moment and played back there before the next.
+GARMI = None  # garmi_start's {world, robot, kinds, objects}
+
+
+def garmi_start(base, joints, objects, env, drive=(0.1, 0.1)):
+    """CRAM's world for garmi_act (as garmi_transport's: `objects` {name: [model, pose,
+    parent, level]}, `env` the apartment), kept between the steps. Returns Reply {ok,
+    secs} or {ok: False, error}."""
+    global GARMI
+    t0 = time.time()
+    try:
+        world, robot, kinds = garmi_world(base, joints, objects, env, drive)
+        GARMI = {"world": world, "robot": robot, "kinds": kinds, "objects": list(objects)}
+        return Reply(ok=True, secs=round(time.time() - t0, 2))
+    except Exception as e:
+        GARMI = None
+        return _failed(e)
+
+
+def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=2, drive_base=True):
+    """One step of the GARMI demo, planned from the lobby's state now (GARMI's `base` [x,
+    y, yaw] and `joints`, the objects' `poses` {name: pose}: those lying free; what CRAM
+    holds, or has in a drawer, stays as CRAM has it): "park" (both arms), "pick" (`obj`:
+    MoveAndPickUpAction by the grasps closest to where GARMI stands, a drawer it lies in
+    opened first) or "place" (`obj`, held, at `target` [x, y, z]: TransportAction's
+    MoveAndPlaceAction, carried there upright). Returns garmi_transport's Reply (a step
+    failing part way: ok False and what it did till then), with held: the objects CRAM's
+    GARMI holds after it, and synced: what of the lobby's state was taken (SYNC_TOL)."""
+    from coraplex.robot_plans.actions.composite.transporting import MoveAndPickUpAction, TransportAction
+    if GARMI is None:
+        return Reply(ok=False, error="no GARMI world: garmi_start(...) first")
+    t0 = time.time()
+    try:
+        world, robot, kinds = GARMI["world"], GARMI["robot"], GARMI["kinds"]
+        synced = _garmi_sync(world, robot, base, joints, poses, SYNC_TOL)
+        right = robot.get_right_arm_if_specified()
+
+        def thing():
+            [a] = [a for a in world.get_semantic_annotations_by_type(kinds[obj]) if a.root.name.name == obj]
+            return a
+
+        def nodes(context):
+            if action == "park":
+                return [ParkArmsAction(arms=robot.all_arms)]
+            if action == "pick":
+                return [MoveAndPickUpAction.from_graspable_by_closest_grasps(graspable=thing(), arm=right, context=context)]
+            if action == "place":
+                goal = Pose(position=Point3(*[float(v) for v in target], reference_frame=world.root), reference_frame=world.root)
+                return [TransportAction.from_graspable_by_closest_grasps(thing(), goal, right, context).place]
+            raise ValueError(f"no action {action} (park, pick, place)")
+        out = _garmi_run(world, robot, nodes, GARMI["objects"], collision_avoidance, stride, drive_base)
+        roots = {id(robot.root)}
+        held = []
+        for n in GARMI["objects"]:  # (held: below GARMI's root)
+            p = world.get_body_by_name(n).parent_connection.parent
+            while p is not None and id(p) not in roots and p is not world.root:
+                c = getattr(p, "parent_connection", None)
+                p = c.parent if c is not None else None
+            if p is not None and id(p) in roots:
+                held.append(n)
+        out.update(held=held, synced=synced, secs=round(time.time() - t0, 2))
         return out
     except Exception as e:
         return _failed(e)
