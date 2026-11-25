@@ -933,12 +933,17 @@ def _xy_yaw(M):
     return [round(float(M[0, 3]), 4), round(float(M[1, 3]), 4), round(math.atan2(M[1, 0], M[0, 0]), 4)]
 
 
+TURNED = set()  # the drawers' joints _cram_env turned the other way (CRAM's position: the lobby's negated)
+
+
 def _cram_env(path, tmp):
     """The environment at `path` as CRAM is to read it (a copy in `tmp`, the lobby's
     model unchanged): each drawer (a body with a slide joint whose range goes below 0
     to 0) with its joint turned the other way (CRAM has a drawer closed at its lower
-    limit) and a handle on its front (a bar 14 cm wide, body <drawer>_handle: CRAM opens a
-    drawer by its handle; the lobby's have none, their fronts are flat)."""
+    limit) and its handle in a body of its own, <drawer>_handle (CRAM opens a drawer by its
+    handle): the drawer's own handle, its collision geoms farthest out the way it opens (the
+    bar, and what is within 3 cm of it: its posts), moved into that body at the bar's centre;
+    a bar 14 cm wide 2.5 cm before its front only where it has none (a flat front)."""
     import xml.etree.ElementTree as ET
     m = mujoco.MjModel.from_xml_path(path)
     d = mujoco.MjData(m)
@@ -961,13 +966,30 @@ def _cram_env(path, tmp):
         axis = np.array([float(v) for v in (el.get("axis") or "0 0 1").split()])
         el.set("axis", " ".join(f"{-v:g}" for v in axis))
         el.set("range", f"0 {-lo:g}")
-        # its front: its collision geoms' farthest along the way it opens (-axis), in its frame
-        R0, p0 = d.xmat[b].reshape(3, 3), d.xpos[b]
+        TURNED.add(m.joint(j).name)
         out = -axis / np.linalg.norm(axis)
-        pts = []
-        for g in range(m.ngeom):
-            if m.geom_bodyid[g] != b or not (m.geom_contype[g] or m.geom_conaffinity[g]):
+        # its own handle: its small collision geoms farthest out (the bar), with those near it
+        els = [e for e in bodies[name] if e.tag == "geom"]
+        gs = [g for g in range(m.ngeom) if m.geom_bodyid[g] == b]
+        coll = [g for g in gs if m.geom_contype[g] or m.geom_conaffinity[g]]
+        small = [g for g in coll if np.max(m.geom_size[g]) < 0.12]
+        if small and len(els) == len(gs):
+            bar = max(small, key=lambda g: m.geom_pos[g] @ out)
+            if (m.geom_pos[bar] @ out) > max((m.geom_pos[g] @ out for g in coll if g not in small), default=-1e9):
+                at = m.geom_pos[bar].copy()
+                hb = ET.SubElement(bodies[name], "body", name=f"{name}_handle", pos=" ".join(f"{v:.6g}" for v in at))
+                for g in small:
+                    if (m.geom_pos[bar] - m.geom_pos[g]) @ out < 0.03:
+                        el_g = els[gs.index(g)]
+                        bodies[name].remove(el_g)
+                        el_g.set("pos", " ".join(f"{v:.6g}" for v in m.geom_pos[g] - at))
+                        el_g.set("quat", " ".join(f"{v:.6g}" for v in m.geom_quat[g]))
+                        hb.append(el_g)
                 continue
+        # none: a bar before its front, its collision geoms' farthest along the way it opens, in its frame
+        R0, p0 = d.xmat[b].reshape(3, 3), d.xpos[b]
+        pts = []
+        for g in coll:
             c, h = m.geom_aabb[g][:3], m.geom_aabb[g][3:]
             R = d.geom_xmat[g].reshape(3, 3)
             for sx in (-1, 1):
@@ -989,9 +1011,122 @@ def _cram_env(path, tmp):
     return out_path
 
 
-def garmi_world(base, joints, objects, env, drive=(0.1, 0.1)):
+def _lobby_garmi_xml(path, tmp):
+    """The lobby's GARMI (`path`: garmi.xml, or garmi_planar.xml) as CRAM's Garmi class
+    reads it (a copy in `tmp`, the lobby's unchanged), in the shape of its URDF: the
+    root <worldbody> (renamed base_link once parsed: LobbyGarmi.from_description; CRAM's
+    drive moves it), base_link's contents in chassis_link on it at base_link's pose (the
+    mobile base's root; base_link's free or planar joints gone), the lift's lift_0_base and lift_0_mount_rotated named lift_0_base_link and
+    lift_0_mount_rotated_link, neck_1 over neck_2 (the neck's root: the pan joint below
+    it), <side>_fr3_link8 between link7 and the hand (the arms' tip, FR3's flange, 10.7 cm
+    on), the TCP sites <side>_fr3_hand_tcp bodies (the grippers' tool frames)."""
+    import xml.etree.ElementTree as ET
+    tree = ET.parse(path)
+    top = tree.getroot()
+    here = os.path.dirname(os.path.abspath(path))
+    for c in top.iter("compiler"):
+        for k in ("meshdir", "texturedir", "assetdir"):
+            if c.get(k) is not None:
+                c.set(k, os.path.normpath(os.path.join(here, c.get(k))))
+    parent = {c: p for p in top.iter() for c in p}
+    bodies = {b.get("name"): b for b in top.iter("body")}
+    world, base = top.find("worldbody"), bodies["base_link"]
+    off = np.array([float(v) for v in (base.get("pos") or "0 0 0").split()])
+    if (base.get("quat") or "1 0 0 0").split() != ["1", "0", "0", "0"]:
+        raise ValueError("base_link turned: not moved onto the worldbody")
+    base_joints = {j.get("name") for j in base if j.tag in ("joint", "freejoint")}
+    # (base_link's contents into chassis_link, at base_link's pose: the mobile base's root,
+    # the lift below it, as the URDF has them)
+    chassis = ET.SubElement(world, "body", name="chassis_link", pos=" ".join(f"{x:g}" for x in off))
+    if base.get("childclass"):
+        chassis.set("childclass", base.get("childclass"))
+    for child in list(base):
+        base.remove(child)
+        if child.tag not in ("joint", "freejoint"):
+            chassis.append(child)
+    parent[base].remove(base)
+    for e in top.iter():  # (what referred to base_link: chassis_link now)
+        for k in ("body1", "body2", "body"):
+            if e.get(k) == "base_link":
+                e.set(k, "chassis_link")
+    for act in top.iter("actuator"):
+        for a in list(act):
+            if a.get("joint") in base_joints:
+                act.remove(a)
+    for k in list(top.iter("keyframe")):
+        top.remove(k)
+    renames = {"lift_0_base": "lift_0_base_link", "lift_0_mount_rotated": "lift_0_mount_rotated_link"}
+    for e in top.iter():
+        for k in ("name", "body1", "body2", "body"):
+            if e.tag in ("body", "exclude", "weld", "connect") and e.get(k) in renames:
+                e.set(k, renames[e.get(k)])
+    neck = bodies["neck_2"]
+    up = parent[neck]
+    i = list(up).index(neck)
+    up.remove(neck)
+    neck1 = ET.Element("body", name="neck_1")
+    neck1.append(neck)
+    up.insert(i, neck1)
+    for side in ("left", "right"):
+        link7 = bodies[f"{side}_fr3_link7"]
+        link8 = ET.Element("body", name=f"{side}_fr3_link8", pos="0 0 0.107")
+        for b in [b for b in link7 if b.tag == "body" and (b.get("pos") or "").split() == ["0", "0", "0.107"]]:
+            link7.remove(b)
+            b.attrib.pop("pos")
+            link8.append(b)
+        link7.append(link8)
+        for site in top.iter("site"):
+            if site.get("name") == f"{side}_fr3_hand_tcp":
+                site.tag = "body"
+                site.attrib.pop("size", None)
+    out = os.path.join(tmp, "lobby_garmi.xml")
+    tree.write(out)
+    return out
+
+
+_LOBBY_GARMI = {}  # LobbyGarmi's class, and the model it is read from (set by garmi_world)
+
+
+def _lobby_garmi_class():
+    """Garmi read from the lobby's MJCF (_lobby_garmi_xml) instead of its URDF. Its
+    collision rules: Garmi's, but none between its own links (Garmi's are its SRDF's,
+    which names the URDF's collision links: the lobby's model has others)."""
+    if "cls" in _LOBBY_GARMI:
+        return _LOBBY_GARMI["cls"]
+    from semantic_digital_twin.collision_checking.collision_rules import AvoidExternalCollisions
+    from semantic_digital_twin.robots.garmi import Garmi
+
+    @dataclass(eq=False)
+    class LobbyGarmi(Garmi):
+        @classmethod
+        def from_description(cls):
+            import tempfile
+            world = MJCFParser.from_file(_lobby_garmi_xml(_LOBBY_GARMI["path"], tempfile.mkdtemp(prefix="lobby_garmi_"))).create_world()
+            with world.modify_world():
+                world.root.name = PrefixedName("base_link")
+            return cls.from_world(world)
+
+        def _setup_collision_rules(self):
+            cm = self._world.collision_manager
+            cm.add_default_rule(AvoidExternalCollisions(buffer_zone_distance=0.05, violated_distance=0.0, robot=self))
+            # (the base's shell keeps a wider berth, as Garmi's: its covers, here the chassis)
+            cm.add_default_rule(AvoidExternalCollisions(buffer_zone_distance=0.2, violated_distance=0.05, robot=self,
+                                                        body_subset={self._world.get_body_in_branch_by_name(self.root, "chassis_link")}))
+    # (CRAM names a semantic annotation's type by its module and finds it by importing
+    # that, merging worlds: this kernel's namespace is no module. Kept with Garmi's own.)
+    import semantic_digital_twin.robots.garmi as garmi_module
+    LobbyGarmi.__module__, LobbyGarmi.__qualname__ = garmi_module.__name__, "LobbyGarmi"
+    garmi_module.LobbyGarmi = LobbyGarmi
+    _LOBBY_GARMI["cls"] = LobbyGarmi
+    return LobbyGarmi
+
+
+def garmi_world(base, joints, objects, env, drive=(0.1, 0.1), robot=None):
     """garmi_transport's CRAM world: the apartment, the objects, GARMI (as its
-    arguments). Returns (world, robot, kinds)."""
+    arguments; `robot`: the lobby's model of it, e.g. "mjcf_assets/robots/aicor/
+    garmi_planar/garmi_planar.xml", read as _lobby_garmi_xml has it: CRAM plans with the
+    lobby's GARMI, its links and its TCP; None: CRAM's own, from garmi_description's
+    URDF). Returns (world, robot, kinds)."""
     import tempfile
     from semantic_digital_twin.reasoning.world_reasoner import WorldReasoner
     from semantic_digital_twin.robots.garmi import Garmi
@@ -1037,7 +1172,11 @@ def garmi_world(base, joints, objects, env, drive=(0.1, 0.1)):
         kinds[name].get_annotation_specification(name, spec, parent_connection_specification=Connection6DoFSpecification()
                                                  ).spawn(world, parent=p)
     x, y, yaw = [float(v) for v in base]
-    robot = RobotSpecification(semantic_annotation_type=Garmi, odom_T_robot_start=_tf(x, y, 0, yaw),
+    kind = Garmi
+    if robot:
+        _LOBBY_GARMI["path"] = ASSETS + robot.removeprefix("mjcf_assets/")
+        kind = _lobby_garmi_class()
+    robot = RobotSpecification(semantic_annotation_type=kind, odom_T_robot_start=_tf(x, y, 0, yaw),
                                drive_translation_velocity_limits=drive[0],
                                drive_rotation_velocity_limits=drive[1]).spawn(world)
     _garmi_sync(world, robot, None, joints)
@@ -1213,22 +1352,54 @@ def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), colli
 GARMI = None  # garmi_start's {world, robot, kinds, objects}
 
 
-def garmi_start(base, joints, objects, env, drive=(0.1, 0.1)):
+def garmi_start(base, joints, objects, env, drive=(0.1, 0.1), robot=None):
     """CRAM's world for garmi_act (as garmi_transport's: `objects` {name: [model, pose,
-    parent, level]}, `env` the apartment), kept between the steps. Returns Reply {ok,
+    parent, level]}, `env` the apartment; `robot`: garmi_world's), kept between the steps. Returns Reply {ok,
     secs} or {ok: False, error}."""
     global GARMI
     t0 = time.time()
     try:
-        world, robot, kinds = garmi_world(base, joints, objects, env, drive)
-        GARMI = {"world": world, "robot": robot, "kinds": kinds, "objects": list(objects)}
+        world, robot, kinds = garmi_world(base, joints, objects, env, drive, robot)
+        GARMI = {"world": world, "robot": robot, "kinds": kinds, "objects": list(objects),
+                 "parents": {n: o[2] for n, o in objects.items()}}
         return Reply(ok=True, secs=round(time.time() - t0, 2))
     except Exception as e:
         GARMI = None
         return _failed(e)
 
 
-def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=2, drive_base=True):
+def _garmi_reset(world, names, poses, env_joints):
+    """Before a step tried again: the objects `names` back where the lobby has them
+    (`poses`), let go of by CRAM's hands, under the parent garmi_start gave them (the
+    world, a drawer); the apartment's joints `env_joints` {name: lobby's position} (a
+    drawer as open as the lobby's). Returns what was reset: {objects, joints}."""
+    out = {"objects": [], "joints": 0}
+    with world.modify_world():
+        for j, q in (env_joints or {}).items():
+            try:
+                dof = world.get_connection_by_name(j).raw_dof
+            except Exception:
+                continue  # (not CRAM's, or no joint of one degree of freedom)
+            world.state[dof.id].position = -float(q) if j in TURNED else float(q)
+            out["joints"] += 1
+    world.notify_state_change()
+    for name in names or []:
+        if name not in (poses or {}) or not world.is_kinematic_structure_entity_in_world_by_name(name):
+            continue
+        body = world.get_body_by_name(name)
+        parent_name = GARMI["parents"].get(name)
+        parent = world.get_body_by_name(parent_name) if parent_name else world.root
+        if body.parent_connection.parent is not parent:
+            world.move_branch(body, parent)
+        M = _object_pose(poses[name], getattr(world, "_lobby_levels", {}).get(name))
+        with world.modify_world():
+            body.parent_connection.origin = HomogeneousTransformationMatrix(data=M, reference_frame=world.root)
+        out["objects"].append(name)
+    return out
+
+
+def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=2, drive_base=True,
+              reset=None, env_joints=None):
     """One step of the GARMI demo, planned from the lobby's state now (GARMI's `base` [x,
     y, yaw] and `joints`, the objects' `poses` {name: pose}: those lying free; what CRAM
     holds, or has in a drawer, stays as CRAM has it): "park" (both arms), "pick" (`obj`:
@@ -1236,14 +1407,20 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
     opened first) or "place" (`obj`, held, at `target` [x, y, z]: TransportAction's
     MoveAndPlaceAction, carried there upright). Returns garmi_transport's Reply (a step
     failing part way: ok False and what it did till then), with held: the objects CRAM's
-    GARMI holds after it, and synced: what of the lobby's state was taken (SYNC_TOL)."""
+    GARMI holds after it, and synced: what of the lobby's state was taken (SYNC_TOL).
+    reset (a step tried again, its last try failed): the objects to put back where the
+    lobby has them, out of CRAM's hands, and the apartment's joints `env_joints` taken
+    (_garmi_reset; synced.reset what was)."""
     from coraplex.robot_plans.actions.composite.transporting import MoveAndPickUpAction, TransportAction
     if GARMI is None:
         return Reply(ok=False, error="no GARMI world: garmi_start(...) first")
     t0 = time.time()
     try:
         world, robot, kinds = GARMI["world"], GARMI["robot"], GARMI["kinds"]
+        reset_ = _garmi_reset(world, reset, poses, env_joints) if (reset or env_joints) else None
         synced = _garmi_sync(world, robot, base, joints, poses, SYNC_TOL)
+        if reset_:
+            synced["reset"] = reset_
         right = robot.get_right_arm_if_specified()
 
         def thing():

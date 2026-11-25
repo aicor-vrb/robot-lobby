@@ -35,6 +35,8 @@ spawned (where Reset puts it: {x, y, yaw}), goal, arrived} of every spawned
 thing, pose(name) one's pose, distance(a, b) between two, body(name) any
 body of the world ('r1/ball', or 'ball': the first so named) as {x, y, z, yaw, up, quat}, upright(robot) the z of its trunk's
 up axis (1 standing, 0 lying on its side), time() the simulated time (s).
+view(name, distance, azim, elev, up, follow=True) puts the window's camera on
+a robot or a body (following it, or turned to it once).
 Acting outside the behaviours: set_goal(robot, x, y, yaw) and stop(robot)
 (its goal marker, as GoTo / Stop do), use_skill(robot, skill, duration=None)
 (a policy skill, e.g. the Microduck's 'kick_right'), reset_world() (the
@@ -95,7 +97,7 @@ def _py(v):
   return None if v is None or v is jsnull else v.to_py() if hasattr(v, 'to_py') else v
 
 
-__all__ = ['GoTo', 'Move', 'Approach', 'Follow', 'Stop', 'Wait', 'robots', 'pose', 'time', 'networked', 'distance',
+__all__ = ['GoTo', 'Move', 'Approach', 'Follow', 'Stop', 'Wait', 'robots', 'pose', 'time', 'networked', 'distance', 'view',
            'body', 'upright', 'set_goal', 'stop', 'use_skill', 'reset_world', 'reset', 'Spawn', 'place', 'set_policy', 'policy',
            'active_skill', 'place_body', 'spawn', 'models', 'remove', 'clear_world', 'pause', 'physics',
            'set_controller', 'controllers', 'inspect', 'ik_chains', 'ik_target', 'set_ik_target', 'set_gripper',
@@ -218,6 +220,16 @@ def networked():
 def body(name):
   """{x, y, z, yaw, up, quat (w, x, y, z)} of a body by its name ('r1/ball', or 'ball'), or None."""
   return _py(lobby_js.body(str(name)))
+
+
+def view(name, distance=None, azim=None, elev=None, up=0.0, follow=True):
+  """Points the window's camera at a robot (its base: a name or a label) or a
+  body ('r1/ball', or 'ball'), `up` m over it: from `distance` m, `azim`
+  (rad: the camera's direction from it about z, 0 along +x) and `elev` (rad
+  over the horizon), each kept as it is if None; follow: the camera goes
+  along with it (as Follow selection does, till another body is selected:
+  orbiting and zooming still work), else it only turns to it once."""
+  lobby_js.view(str(name), distance, azim, elev, float(up), bool(follow))
 
 
 def upright(robot):
