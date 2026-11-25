@@ -61,8 +61,9 @@ HELD = 0.25                  # m: an object this close to a hand's body (the wri
 LIFTED = 0.03                # m: and this much over where it lay
 NEAR = 0.10                  # m: a placed object this close to its target is on it
 HANDS = ("left_fr3_hand", "right_fr3_hand")
-VIEW = {"distance": 3.5, "azim": -2.3, "elev": 0.55, "up": 0.9}  # the window's camera on GARMI (following it): 3.5 m off,
-                             # from behind on its left as it faces the kitchen, 0.9 m over its base (lobby.view)
+LIVE = True                  # CRAM's world shown in the session's cramera viewer as it plans (its address printed)
+VIEW = {"distance": 3.5, "azim": -2.3, "elev": 0.55, "up": 0.9}  # the window's camera turned to GARMI at the start:
+                             # 3.5 m off, from behind on its left as it faces the kitchen, 0.9 m over its base (lobby.view)
 plan = {}                    # the lobby's names: "apartment", "garmi", "bowl", "spoon"
 state = {"failed": False}    # a step failed: the next plan puts CRAM's world back to the lobby's first
 
@@ -117,7 +118,7 @@ def objects():
 def start_cell():
     p = lobby.pose(plan["garmi"])
     return lobby.cram_call("garmi_start", [p["x"], p["y"], p["yaw"]], joints(), objects(), [[APARTMENT, 0.0, 0.0, 0.0, 0.0]],
-                           robot=GARMI)  # (CRAM plans with this very model: lobby_cram._lobby_garmi_xml)
+                           robot=GARMI, live=LIVE)  # (CRAM plans with this very model: lobby_cram._lobby_garmi_xml)
 
 
 def act_cell(action, obj=None):
@@ -165,6 +166,9 @@ class Plan(py_trees.behaviour.Behaviour):
             self.failed = v.get("error")
             print(f"{self.name}: CRAM's plan failed part way ({len(v['ctrl'])} steps; executed): {self.failed}")
         self.result = {"value": v}
+        if v.get("live"):
+            url = (lobby.cram_state().get("url") or "").rstrip("/")
+            print(f"CRAM's world live in cramera: {url}/cramera/?live=http://127.0.0.1:8765")
         self.feedback_message = f"took {secs:.1f} s" + (f": {len(v['ctrl'])} steps" if self.steps else "") \
             + ("" if v.get("ok") is not False else " (failed part way)")
         print(f"{self.name}: {self.feedback_message}")

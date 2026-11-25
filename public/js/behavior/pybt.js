@@ -49,20 +49,17 @@ export function loadPython(onProgress) {
       time: () => world?.app.data?.time ?? 0,
       networked: () => !!world?.app.net,
       body: (name) => bodyState(name),
-      view: (name, dist, azim, elev, up, follow) => {
-        // the window's camera on a robot (its base) or a body, `up` m over it: following it, or turned to it once
-        const r = robotOf(name), at = () => {
-          if (r) { const d = world?.app.data, b = r.bodyOffset; return d ? [d.xpos[3 * b], d.xpos[3 * b + 1], d.xpos[3 * b + 2] + up] : null; }
-          const s = bodyState(name);
-          return s ? [s.x, s.y, s.z + up] : null;
-        };
-        if (!at()) throw new Error(`no robot or body ${name}`);
+      view: (name, dist, azim, elev, up) => {
+        // the window's camera turned to a robot (its base) or a body, `up` m over it
+        const r = robotOf(name), d = world.app.data, s = r ? null : bodyState(name);
+        const at = r ? [d.xpos[3 * r.bodyOffset], d.xpos[3 * r.bodyOffset + 1], d.xpos[3 * r.bodyOffset + 2] + up]
+          : s ? [s.x, s.y, s.z + up] : fail(`no robot or body ${name}`);
         const o = world.app.orbit;
         if (dist != null) o.dist = dist;
         if (azim != null) o.azim = azim;
         if (elev != null) o.elev = Math.max(-1.5, Math.min(1.5, elev));
-        if (follow) o.track(at);
-        else { o.track(null); o.focus(at()); }
+        o.track(null);
+        o.focus(at);
       },
       upright: (name) => {
         const r = robotOf(name);

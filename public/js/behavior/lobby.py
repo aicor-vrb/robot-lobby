@@ -35,8 +35,8 @@ spawned (where Reset puts it: {x, y, yaw}), goal, arrived} of every spawned
 thing, pose(name) one's pose, distance(a, b) between two, body(name) any
 body of the world ('r1/ball', or 'ball': the first so named) as {x, y, z, yaw, up, quat}, upright(robot) the z of its trunk's
 up axis (1 standing, 0 lying on its side), time() the simulated time (s).
-view(name, distance, azim, elev, up, follow=True) puts the window's camera on
-a robot or a body (following it, or turned to it once).
+view(name, distance, azim, elev, up) turns the window's camera to a robot or
+a body.
 Acting outside the behaviours: set_goal(robot, x, y, yaw) and stop(robot)
 (its goal marker, as GoTo / Stop do), use_skill(robot, skill, duration=None)
 (a policy skill, e.g. the Microduck's 'kick_right'), reset_world() (the
@@ -222,14 +222,12 @@ def body(name):
   return _py(lobby_js.body(str(name)))
 
 
-def view(name, distance=None, azim=None, elev=None, up=0.0, follow=True):
-  """Points the window's camera at a robot (its base: a name or a label) or a
-  body ('r1/ball', or 'ball'), `up` m over it: from `distance` m, `azim`
+def view(name, distance=None, azim=None, elev=None, up=0.0):
+  """Turns the window's camera to a robot (its base: a name or a label) or a
+  body ('r1/ball', or 'ball'), `up` m over it, once: from `distance` m, `azim`
   (rad: the camera's direction from it about z, 0 along +x) and `elev` (rad
-  over the horizon), each kept as it is if None; follow: the camera goes
-  along with it (as Follow selection does, till another body is selected:
-  orbiting and zooming still work), else it only turns to it once."""
-  lobby_js.view(str(name), distance, azim, elev, float(up), bool(follow))
+  over the horizon), each kept as it is if None."""
+  lobby_js.view(str(name), distance, azim, elev, float(up))
 
 
 def upright(robot):

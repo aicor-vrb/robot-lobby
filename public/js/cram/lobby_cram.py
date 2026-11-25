@@ -1261,6 +1261,8 @@ def _garmi_run(world, robot, make_nodes, objects, collision_avoidance=True, stri
         ex0 = KinematicallySimulatedPlanExecutor  # (its adaptations, but the one writing the odometry)
         kw["plan_adaptations"] = [a for a in ex0.__dataclass_fields__["plan_adaptations"].default_factory()
                                   if not isinstance(a, WriteTheOdometryInsteadOfDriving)]
+    if LIVE is not None and LIVE.world is world:  # (the plan published to the cramera viewer too)
+        kw["extensions"] = [LIVE.progress()]
     ex = KinematicallySimulatedPlanExecutor(_garmi_context(world, robot), collision_avoidance=collision_avoidance, **kw)
     nodes = make_nodes(ex.context)
     acts = list(GARMI_CTRL)
@@ -1349,20 +1351,58 @@ def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), colli
 
 # One step at a time: garmi_start once (CRAM's world, kept), then garmi_act per step, each
 # planned from the lobby's state of that moment and played back there before the next.
-GARMI = None  # garmi_start's {world, robot, kinds, objects}
+GARMI = None  # garmi_start's {world, robot, kinds, objects, parents}
+LIVE = None   # cramera-bridge's LiveVisualization serving GARMI's world (garmi_start's live), or None
 
 
-def garmi_start(base, joints, objects, env, drive=(0.1, 0.1), robot=None):
+def _live_visualization(world):
+    """cramera-bridge's LiveVisualization serving `world`, started. The image's
+    cramera-bridge imports giskardpy's InFieldOfView, which the CRAM it is pinned to
+    has not (yet): a stand-in, as only the viewer's plan builder compiles it."""
+    import giskardpy.motion_statechart.monitors.cartesian_monitors as monitors
+    if not hasattr(monitors, "InFieldOfView"):
+        class InFieldOfView:  # (cramera_bridge.live.constraints: a constraint the plan builder makes only)
+            def __init__(self, *a, **kw):
+                raise NotImplementedError("InFieldOfView: not in this CRAM's giskardpy")
+        monitors.InFieldOfView = InFieldOfView
+    from cramera_bridge.visualization import LiveVisualization
+    return LiveVisualization(world=world).start()
+
+
+def garmi_live_stop():
+    """Stops serving CRAM's world to the cramera viewer (garmi_start's live), which
+    writes its recording as a bundle (in ~/.cramera/scenes). Returns Reply {ok, live}."""
+    global LIVE
+    if LIVE is not None:
+        try:
+            LIVE.stop()
+        finally:
+            LIVE = None
+    return Reply(ok=True, live=False)
+
+
+def garmi_start(base, joints, objects, env, drive=(0.1, 0.1), robot=None, live=False):
     """CRAM's world for garmi_act (as garmi_transport's: `objects` {name: [model, pose,
-    parent, level]}, `env` the apartment; `robot`: garmi_world's), kept between the steps. Returns Reply {ok,
-    secs} or {ok: False, error}."""
-    global GARMI
+    parent, level]}, `env` the apartment; `robot`: garmi_world's), kept between the steps.
+    live: the world served to the cramera viewer as it changes (cramera-bridge's
+    LiveVisualization, at 127.0.0.1:8765 in the session: its page /cramera/?live=
+    http://127.0.0.1:8765 follows it), each step's plan published with it; one served
+    before stopped first (garmi_live_stop). Returns Reply {ok, secs, live} or {ok: False,
+    error}."""
+    global GARMI, LIVE
     t0 = time.time()
     try:
+        garmi_live_stop()
         world, robot, kinds = garmi_world(base, joints, objects, env, drive, robot)
         GARMI = {"world": world, "robot": robot, "kinds": kinds, "objects": list(objects),
                  "parents": {n: o[2] for n, o in objects.items()}}
-        return Reply(ok=True, secs=round(time.time() - t0, 2))
+        live_error = None
+        if live:  # (the world planned in all the same if it cannot be served)
+            try:
+                LIVE = _live_visualization(world)
+            except Exception as e:
+                live_error = f"{type(e).__name__}: {e}"
+        return Reply(ok=True, secs=round(time.time() - t0, 2), live=LIVE is not None, live_error=live_error)
     except Exception as e:
         GARMI = None
         return _failed(e)
