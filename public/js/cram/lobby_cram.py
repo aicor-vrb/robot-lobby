@@ -495,7 +495,8 @@ class Task:
         def sample():
             ctrl.append([round(float(world.state[d].position) * k, 5) for d, k in zip(dofs, scale)])
         sample()
-        ex = KinematicallySimulatedPlanExecutor(StatechartContext.with_extensions(world, [RobotAccess(self.r)]))
+        ex = KinematicallySimulatedPlanExecutor(StatechartContext.with_extensions(world, [RobotAccess(self.r)]),
+                                                extensions=_live_extensions(world))
         tick = ex.tick
 
         def ticked(*a, **kw):
@@ -515,6 +516,77 @@ class Task:
         return acts, ctrl, round(dt, 4)
 
 
+def _live_running():
+    """The LiveVisualization this kernel runs already, or None: the module run again in
+    the kernel (the lobby connecting to it anew) keeps serving with it, as its port is
+    taken while it runs."""
+    import gc
+    return next((o for o in gc.get_objects() if type(o).__name__ == "LiveVisualization"
+                 and getattr(o, "publisher", None) is not None), None)
+
+
+LIVE = globals().get("LIVE") or _live_running()  # cramera-bridge's LiveVisualization serving the world planned in last, or None
+LIVE_WANTED = globals().get("LIVE_WANTED", False)  # whether to serve it (start, scene_start, garmi_start: live, by default True)
+LIVE_ERROR = None    # why it could not be served, or None
+
+
+def _live_visualization(world):
+    """cramera-bridge's LiveVisualization serving `world`, started. The image's
+    cramera-bridge imports giskardpy's InFieldOfView, which the CRAM it is pinned to
+    has not (yet): a stand-in, as only the viewer's plan builder compiles it."""
+    import giskardpy.motion_statechart.monitors.cartesian_monitors as monitors
+    if not hasattr(monitors, "InFieldOfView"):
+        class InFieldOfView:  # (cramera_bridge.live.constraints: a constraint the plan builder makes only)
+            def __init__(self, *a, **kw):
+                raise NotImplementedError("InFieldOfView: not in this CRAM's giskardpy")
+        monitors.InFieldOfView = InFieldOfView
+    from cramera_bridge.visualization import LiveVisualization
+    return LiveVisualization(world=world).start()
+
+
+def live_stop():
+    """Stops serving CRAM's world to the cramera viewer, which writes its recording as a
+    bundle (in ~/.cramera/scenes). Returns Reply {ok, live}."""
+    global LIVE
+    if LIVE is not None:
+        try:
+            LIVE.stop()
+        finally:
+            LIVE = None
+    return Reply(ok=True, live=False)
+
+
+garmi_live_stop = live_stop  # (its earlier name)
+
+
+def _live_serve(world, wanted=None):
+    """`world` served to the cramera viewer as it changes (cramera-bridge's
+    LiveVisualization, at 127.0.0.1:8765 in the session: its page /cramera/?live=
+    http://127.0.0.1:8765 follows it), if LIVE_WANTED (`wanted`: set it first); the
+    world served before stopped first, one built anew served instead. A world that
+    cannot be served is planned in all the same (LIVE_ERROR: why). Returns
+    {live, live_error} for a Reply."""
+    global LIVE, LIVE_WANTED, LIVE_ERROR
+    if wanted is not None:
+        LIVE_WANTED = bool(wanted)
+    if not LIVE_WANTED:
+        live_stop()
+    elif LIVE is None or LIVE.world is not world:
+        live_stop()
+        try:
+            LIVE, LIVE_ERROR = _live_visualization(world), None
+        except Exception as e:
+            LIVE_ERROR = f"{type(e).__name__}: {e}"
+    return {"live": LIVE is not None, "live_error": LIVE_ERROR if LIVE_WANTED else None}
+
+
+def _live_extensions(world):
+    """The executor extensions publishing a plan run in `world` to the cramera viewer
+    (the world served first if it is not yet: _live_serve)."""
+    _live_serve(world)
+    return [LIVE.progress()] if LIVE is not None and LIVE.world is world else []
+
+
 TASK = None  # start()'s, for act()
 
 
@@ -523,18 +595,19 @@ def _failed(e):
     return Reply(ok=False, error=f"{type(e).__name__}: {e}"[:600], where=traceback.format_exc()[-1500:])
 
 
-def start(robot, base, joints, obj, obj_pose, grasp_height=0.025, env=()):
+def start(robot, base, joints, obj, obj_pose, grasp_height=0.025, env=(), live=True):
     """CRAM's world for act(): `robot` (a model of ROBOTS) with its base at `base`
     [x, y, z, yaw] in the lobby, its joints {name: position}, the object `obj` (a
     model path) at `obj_pose` ([x, y, z, yaw] or [x, y, z, qw, qx, qy, qz]: its
     body's), and `env`: [[model, x, y, z, yaw]] that stand around, fixed (the
-    table the robot is on), each at its origin's pose in the lobby."""
+    table the robot is on), each at its origin's pose in the lobby. live: the world
+    served to the cramera viewer, each plan published with it (_live_serve)."""
     global TASK
     t0 = time.time()
     try:
         TASK = Task(robot, base, obj, grasp_height, env)
         TASK.build(joints, obj_pose)
-        return Reply(ok=True, secs=round(time.time() - t0, 2), obj=TASK.obj_in_lobby())
+        return Reply(ok=True, secs=round(time.time() - t0, 2), obj=TASK.obj_in_lobby(), **_live_serve(TASK.world, live))
     except Exception as e:
         TASK = None
         return _failed(e)
@@ -799,7 +872,8 @@ class Scene:
         def sample():
             ctrl.append([round(float(world.state[d].position) * k, 5) for d, k in zip(dofs, scale)])
         sample()
-        ex = KinematicallySimulatedPlanExecutor(StatechartContext.with_extensions(world, [RobotAccess(self.r[robot])]))
+        ex = KinematicallySimulatedPlanExecutor(StatechartContext.with_extensions(world, [RobotAccess(self.r[robot])]),
+                                                extensions=_live_extensions(world))
         tick = ex.tick
 
         def ticked(*a, **kw):
@@ -831,17 +905,18 @@ def _listed(n):
     return n if isinstance(n, list) else [n]
 
 
-def scene_start(robots, joints, objects, poses, env=()):
+def scene_start(robots, joints, objects, poses, env=(), live=True):
     """CRAM's world for scene_act(): `robots` {name: [model, x, y, z, yaw]} (each a
     model of ROBOTS, its base's pose in the lobby), their `joints` {name: {joint:
     position}}, `objects` {name: model} at `poses` {name: pose} (as start's), `env`
-    (as start's)."""
+    (as start's), `live` (as start's)."""
     global SCENE
     t0 = time.time()
     try:
         SCENE = Scene(robots, objects, env)
         SCENE.build(joints, poses)
-        return Reply(ok=True, secs=round(time.time() - t0, 2), objects={o: SCENE.obj_in_lobby(o) for o in SCENE.objects})
+        return Reply(ok=True, secs=round(time.time() - t0, 2), objects={o: SCENE.obj_in_lobby(o) for o in SCENE.objects},
+                     **_live_serve(SCENE.world, live))
     except Exception as e:
         SCENE = None
         return _failed(e)
@@ -1261,8 +1336,7 @@ def _garmi_run(world, robot, make_nodes, objects, collision_avoidance=True, stri
         ex0 = KinematicallySimulatedPlanExecutor  # (its adaptations, but the one writing the odometry)
         kw["plan_adaptations"] = [a for a in ex0.__dataclass_fields__["plan_adaptations"].default_factory()
                                   if not isinstance(a, WriteTheOdometryInsteadOfDriving)]
-    if LIVE is not None and LIVE.world is world:  # (the plan published to the cramera viewer too)
-        kw["extensions"] = [LIVE.progress()]
+    kw["extensions"] = _live_extensions(world)  # (the plan published to the cramera viewer too)
     ex = KinematicallySimulatedPlanExecutor(_garmi_context(world, robot), collision_avoidance=collision_avoidance, **kw)
     nodes = make_nodes(ex.context)
     acts = list(GARMI_CTRL)
@@ -1352,57 +1426,20 @@ def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), colli
 # One step at a time: garmi_start once (CRAM's world, kept), then garmi_act per step, each
 # planned from the lobby's state of that moment and played back there before the next.
 GARMI = None  # garmi_start's {world, robot, kinds, objects, parents}
-LIVE = None   # cramera-bridge's LiveVisualization serving GARMI's world (garmi_start's live), or None
 
 
-def _live_visualization(world):
-    """cramera-bridge's LiveVisualization serving `world`, started. The image's
-    cramera-bridge imports giskardpy's InFieldOfView, which the CRAM it is pinned to
-    has not (yet): a stand-in, as only the viewer's plan builder compiles it."""
-    import giskardpy.motion_statechart.monitors.cartesian_monitors as monitors
-    if not hasattr(monitors, "InFieldOfView"):
-        class InFieldOfView:  # (cramera_bridge.live.constraints: a constraint the plan builder makes only)
-            def __init__(self, *a, **kw):
-                raise NotImplementedError("InFieldOfView: not in this CRAM's giskardpy")
-        monitors.InFieldOfView = InFieldOfView
-    from cramera_bridge.visualization import LiveVisualization
-    return LiveVisualization(world=world).start()
-
-
-def garmi_live_stop():
-    """Stops serving CRAM's world to the cramera viewer (garmi_start's live), which
-    writes its recording as a bundle (in ~/.cramera/scenes). Returns Reply {ok, live}."""
-    global LIVE
-    if LIVE is not None:
-        try:
-            LIVE.stop()
-        finally:
-            LIVE = None
-    return Reply(ok=True, live=False)
-
-
-def garmi_start(base, joints, objects, env, drive=(0.1, 0.1), robot=None, live=False):
+def garmi_start(base, joints, objects, env, drive=(0.1, 0.1), robot=None, live=True):
     """CRAM's world for garmi_act (as garmi_transport's: `objects` {name: [model, pose,
     parent, level]}, `env` the apartment; `robot`: garmi_world's), kept between the steps.
-    live: the world served to the cramera viewer as it changes (cramera-bridge's
-    LiveVisualization, at 127.0.0.1:8765 in the session: its page /cramera/?live=
-    http://127.0.0.1:8765 follows it), each step's plan published with it; one served
-    before stopped first (garmi_live_stop). Returns Reply {ok, secs, live} or {ok: False,
-    error}."""
-    global GARMI, LIVE
+    live: the world served to the cramera viewer, each step's plan published with it
+    (_live_serve). Returns Reply {ok, secs, live, live_error} or {ok: False, error}."""
+    global GARMI
     t0 = time.time()
     try:
-        garmi_live_stop()
         world, robot, kinds = garmi_world(base, joints, objects, env, drive, robot)
         GARMI = {"world": world, "robot": robot, "kinds": kinds, "objects": list(objects),
                  "parents": {n: o[2] for n, o in objects.items()}}
-        live_error = None
-        if live:  # (the world planned in all the same if it cannot be served)
-            try:
-                LIVE = _live_visualization(world)
-            except Exception as e:
-                live_error = f"{type(e).__name__}: {e}"
-        return Reply(ok=True, secs=round(time.time() - t0, 2), live=LIVE is not None, live_error=live_error)
+        return Reply(ok=True, secs=round(time.time() - t0, 2), **_live_serve(world, live))
     except Exception as e:
         GARMI = None
         return _failed(e)

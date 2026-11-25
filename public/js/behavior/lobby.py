@@ -72,7 +72,8 @@ CRAM (a kernel in a cramera Binder session, public/js/cram/): Cram() (the
 link ready: RUNNING while the session starts), CramRun(name, code,
 on_result=None) (a cell; its value in .result), cram_call(function, *args,
 **kwargs) (such a cell's code), cram_run(code) / cram_result(id) (a cell
-without a behaviour: None until it is done), cram_state().
+without a behaviour: None until it is done), cram_state(), cram_live_url() (the
+session's cramera viewer following CRAM's world live).
 Removing and resetting ask the user first in a tree the Agent runs (while
 its "Ask before removing or resetting" is on); declined, the tree fails.
 """
@@ -101,7 +102,7 @@ __all__ = ['GoTo', 'Move', 'Approach', 'Follow', 'Stop', 'Wait', 'robots', 'pose
            'body', 'upright', 'set_goal', 'stop', 'use_skill', 'reset_world', 'reset', 'Spawn', 'place', 'set_policy', 'policy',
            'active_skill', 'place_body', 'spawn', 'models', 'remove', 'clear_world', 'pause', 'physics',
            'set_controller', 'controllers', 'inspect', 'ik_chains', 'ik_target', 'set_ik_target', 'set_gripper',
-           'set_actuators', 'cram_state', 'cram_call', 'cram_run', 'cram_result', 'Cram', 'CramRun']
+           'set_actuators', 'cram_state', 'cram_live_url', 'cram_call', 'cram_run', 'cram_result', 'Cram', 'CramRun']
 
 _STATUS = {'running': Status.RUNNING, 'success': Status.SUCCESS, 'failure': Status.FAILURE}
 
@@ -474,6 +475,25 @@ def cram_state():
   return json.loads(lobby_js.cram_state())
 
 
+def cram_live_url():
+  """The address of the session's cramera viewer following CRAM's world live
+  (lobby_cram's start, scene_start and garmi_start serve it), or None while
+  there is no session."""
+  url = (cram_state().get('url') or '').rstrip('/')
+  return f'{url}/cramera/?live=http://127.0.0.1:8765' if url else None
+
+
+def _live_note(value, name):
+  """Prints where CRAM's world is followed live, if `value` (a lobby_cram
+  start's) says it is served, or why it is not."""
+  if not isinstance(value, dict):
+    return
+  if value.get('live'):
+    print(f"{name}: CRAM's world live in cramera: {cram_live_url()}")
+  elif value.get('live_error'):
+    print(f"{name}: CRAM's world not live in cramera: {value['live_error']}")
+
+
 def cram_call(function, *args, **kwargs):
   """A cell calling `function` (a name in the CRAM kernel, e.g. lobby_cram.py's
   'pick_and_place') with these arguments (numbers, strings, lists, dicts…)."""
@@ -546,6 +566,8 @@ class CramRun(py_trees.behaviour.Behaviour):
     if r.get('ok') and isinstance(v, dict) and v.get('ok') is False:
       r['ok'], r['error'] = False, v.get('error')
     ok = bool(r.get('ok'))
+    if ok:
+      _live_note(v, self.name)
     if ok and self.on_result is not None and self.on_result(r) is False:
       ok = False
     self.feedback_message = 'done' if ok else (r.get('error') or 'failed').splitlines()[0][:200]

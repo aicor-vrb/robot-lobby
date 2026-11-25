@@ -17,7 +17,7 @@
 
 import { launchBinder } from '../net/serverpanel.js';
 
-const BINDER = { hub: 'https://binder.intel4coro.de', repo: 'gh/yxzhan/cramera/main', path: '' };
+const BINDER = { hub: 'https://binder.intel4coro.de', repo: 'gh/yxzhan/cramera/binder', path: '' };
 const KEY = 'mujoco-filament/cram-session';
 const MODULE = new URL('./lobby_cram.py', import.meta.url);
 const KERNEL = 'cram';
