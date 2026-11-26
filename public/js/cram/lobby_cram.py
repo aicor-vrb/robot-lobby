@@ -106,6 +106,47 @@ class PlaceAnyTurn(PlaceAction):
         return CartesianPosition(root_link=root, tip_link=tip, goal_point=target.position,
                                  threshold=self.position_threshold)
 
+
+# A place with the object level (Scene.node's tcp "level"): while the object is held, giskard's
+# goals are where the object itself goes (the TCP's goal of each step, PlaceAction's, turned
+# back into the object's by the grasp it is held by) and that its axis most upright now stands
+# upright (AlignPlanes on the object: 3 + 2 constraints, as many as an arm of 5 joints has; the
+# hand pitched however that takes). A cube lands flat on a face, where it was meant to. Once it
+# is let go (the retract), only where the TCP goes. An arm of 5 joints keeps its jaws level:
+# the object level only where the hand pitches as it did at the pick (or a quarter turn off).
+class PlaceLevel(PlaceAnyTurn):
+    def create_steps(self):
+        self._lobby_held, self._lobby_last = True, None  # (the steps before the retract: the object held)
+        return super().create_steps()
+
+    def _retract_steps(self, arm, retract_pose):
+        self._lobby_held = False
+        return super()._retract_steps(arm, retract_pose)
+
+    def _reach_target(self, target, root, tip):
+        if not getattr(self, "_lobby_held", False):  # the retract: straight up from where it let go, as far as PlaceAction
+            last = getattr(self, "_lobby_last", None)  # draws back (its way back is the grasp's as if the object were
+            if last is None:  # turned as the base is, not as the hand holds it: off to a side, the jaws dragging it along)
+                return super()._reach_target(target, root, tip)
+            p = last.to_np()[:3, 3]
+            p[2] += float(np.linalg.norm(target.to_np()[:3, 3] - last.to_np()[:3, 3]))
+            return CartesianPosition(root_link=root, tip_link=tip, goal_point=Point3(*p, reference_frame=last.reference_frame),
+                                     threshold=self.position_threshold)
+        self._lobby_last = target
+        body = self.object_designator.root
+        ee = self._holding_arm_and_grasp()[0].end_effector
+        obj_T_tool = self.world.transform(ee.tool_frame_goal_for_grasp(ee.held_body_T_grasp), body).to_np()
+        p = (target.to_np() @ np.linalg.inv(obj_T_tool))[:3, 3]  # (the object's place, the TCP at `target`)
+        R = body.global_pose.to_np()[:3, :3]
+        i = int(np.argmax(np.abs(R[2])))
+        e = np.eye(3)[i] * (1.0 if R[2, i] > 0 else -1.0)  # (in the object's frame)
+        return _mixins.Parallel(nodes=[
+            CartesianPosition(root_link=root, tip_link=body, goal_point=Point3(*p, reference_frame=target.reference_frame),
+                              threshold=self.position_threshold),
+            AlignPlanes(root_link=root, tip_link=body, goal_normal=Vector3(0.0, 0.0, 1.0, reference_frame=target.reference_frame),
+                        tip_normal=Vector3(*e, reference_frame=body), threshold=self.orientation_threshold),
+        ], name="CartesianPositionAndObjectLevel")
+
 # A pick turned by Scene.pick_grasp_turned (its grasp marked lobby_free_approach): each of
 # its TCP goals (over the grasp, onto it, held there while the gripper closes, lifted) only
 # where the TCP is and how its closing axis lies (giskard's CartesianPosition and
@@ -221,6 +262,33 @@ _CUBE_TURNS = [P for P in (np.array([[sx if c == r else 0 for c in range(3)] for
                            for signs in ((a, b, c) for a in (1, -1) for b in (1, -1) for c in (1, -1)))
                if round(np.linalg.det(P)) == 1]
 SYMMETRY = {"mjcf_assets/objects/custom/cube/cube.xml": _CUBE_TURNS}
+
+
+def _grasp_nearest_hand(world, S, model, body, g):
+    """Grasp `g` (of `body`, an object of `model`) turned about the object's vertical
+    by one of its SYMMETRY's turns (a cube: a quarter) so that its closing axis lies
+    nearest the TCP's as it is now (S: ROBOTS' entry): the hand turns least getting
+    there. The object's one grasp otherwise always closes along the same of its axes,
+    a cube's straight out from the base: the hand of an arm that closes across turned
+    a quarter on the way. (The same way round: CRAM's goal is the TCP's whole turn,
+    a parallel gripper's closing axis the other way round a half turn of the hand.)"""
+    turns = [P for P in SYMMETRY.get(model, ()) if abs(P[2, 2] - 1) < 1e-9]  # (about its own z: upright, about the vertical)
+    if len(turns) < 2:
+        return g
+    tcp = next(b for b in world.bodies if b.name.name == S["tcp"])
+    k_now = tcp.global_pose.to_np()[:3, "xyz".index(S["closing"])]
+    W, G = body.global_pose.to_np()[:3, :3], g.grasp_pose.to_np()
+
+    P = max(turns, key=lambda P: float(k_now @ (W @ P @ G[:3, 1])))  # (the grasp frame's y: its closing axis)
+    if np.allclose(P, np.eye(3)):
+        return g
+    M = np.eye(4)
+    M[:3, :3] = P @ G[:3, :3]
+    M[:3, 3] = P @ G[:3, 3]
+    w_, x_, y_, z_ = _mat_to_quat(M[:3, :3])
+    rf = g.grasp_pose.reference_frame
+    pose = HomogeneousTransformationMatrix.from_xyz_quaternion(*M[:3, 3], x_, y_, z_, w_, reference_frame=rf).pose
+    return dataclasses.replace(g, grasp_pose=pose)
 
 
 def _quat_to_mat(q):
@@ -544,6 +612,7 @@ class Task:
             return ParkArmsAction(arms=r.all_arms)
         if action == "pick":
             [g] = self.piece.grasp_candidates()
+            g = _grasp_nearest_hand(self.world, self.S, self.obj, self.body, g)  # (the hand turned least)
             if "fixed_jaw" in self.S:  # (the grasp frame's y: the closing axis, the fixed jaw on its -y side)
                 d = g.width_along_closing_axis / 2 + self.S["fixed_jaw"]
                 M = g.grasp_pose.to_np() @ np.array([[1, 0, 0, 0], [0, 1, 0, -d], [0, 0, 1, 0], [0, 0, 0, 1.0]])
@@ -903,6 +972,39 @@ def _renamed(S, tag):
             "fingers": [[a, r(b), j] for a, b, j in S["fingers"]]}
 
 
+def _passive_xml(path, tmp):
+    """A robot CRAM does not control (`path`: its MJCF), as CRAM's world takes it in (a
+    copy in `tmp`, the lobby's unchanged): the joints of its root bodies a free joint
+    instead (a planar base's x, y and yaw: CRAM's MJCF reader takes several joints in one
+    body for one; Scene.sync puts the base where the lobby's joints have it), its actuators and
+    keyframes too. Returns the copy's path and the joints taken out, {root body: [(name,
+    type, axis)]}."""
+    import xml.etree.ElementTree as ET
+    tree = ET.parse(path)
+    top = tree.getroot()
+    here = os.path.dirname(os.path.abspath(path))
+    for c in top.iter("compiler"):
+        for k in ("meshdir", "texturedir", "assetdir"):
+            if c.get(k) is not None:
+                c.set(k, os.path.normpath(os.path.join(here, c.get(k))))
+    gone = {}
+    for b in top.find("worldbody").findall("body"):
+        for j in [j for j in b if j.tag in ("joint", "freejoint")]:
+            if j.tag == "freejoint" or j.get("type") == "free":
+                raise ValueError(f"{b.get('name')}: a free joint (a passive robot's base: planar joints)")
+            gone.setdefault(b.get("name"), []).append(
+                (j.get("name"), j.get("type") or "hinge", [float(v) for v in (j.get("axis") or "0 0 1").split()]))
+            b.remove(j)
+        if b.get("name") in gone:  # (a free joint instead: CRAM's 6-DoF connection, its pose set as an object's)
+            b.insert(0, ET.Element("freejoint", name=f"{b.get('name')}_pose"))
+    for t in ("actuator", "keyframe"):
+        for e in list(top.iter(t)):
+            top.remove(e)
+    out = os.path.join(tmp, os.path.basename(path))
+    tree.write(out)
+    return out, gone
+
+
 class Scene:
     """Robots and objects in one CRAM world, in the lobby's frame (its origin, its z):
     each robot of ROBOTS at its base's pose, the objects at theirs, what stands around
@@ -910,15 +1012,22 @@ class Scene:
     are (in its way: CRAM's world has them); what one has put down another picks up.
     The world stays between actions, as Task's."""
 
-    def __init__(self, robots, objects, env=()):
+    def __init__(self, robots, objects, env=(), passive=None, avoid=None):
         """robots: {name: [model, x, y, z, yaw]} (the lobby's names), objects: {name:
-        model}, env: [[model, x, y, z, yaw]]."""
+        model}, env: [[model, x, y, z, yaw]], passive: robots CRAM does not control
+        {name: [model, x, y, z, yaw]} (their spawn poses: their joints, a planar base's
+        too, are synced as the others', from the lobby), avoid: None (no collision
+        avoidance) or the distance (m) the robots' links keep from everything else
+        (CRAM's AvoidExternalCollisions; the links that stand on what they are on
+        excepted)."""
         for model, *_ in robots.values():
             if model not in ROBOTS:
                 raise KeyError(f"CRAM has no robot class for {model} (lobby_cram.ROBOTS: {', '.join(ROBOTS)})")
         self.robots = {n: (m, [float(v) for v in base]) for n, (m, *base) in robots.items()}
         self.objects = dict(objects)
         self.env = [(m, [float(v) for v in pose]) for m, *pose in env or ()]
+        self.passive = {n: (m, [float(v) for v in pose]) for n, (m, *pose) in (passive or {}).items()}
+        self.avoid = avoid
         self.S = {n: _renamed(ROBOTS[m], n) for n, (m, _) in self.robots.items()}
         self.fingers = {j for S in self.S.values() for j in S["open"]}
 
@@ -940,6 +1049,25 @@ class Scene:
                 _classes[key] = make_robot_class(S, park_pose(path, S))
             self.r[n] = _classes[key].from_world(world)
             self.r[n].arm.end_effector.get_joint_state_by_type(GripperState.OPEN).apply_to(world)  # (nothing held)
+        self.passive_root = {}  # name: (its root body, the joints taken out of it, its spawn pose)
+        for n, (model, (x, y, z, yaw)) in self.passive.items():
+            import tempfile
+            path, gone = _passive_xml(ASSETS + model.removeprefix("mjcf_assets/"), tempfile.mkdtemp(prefix="lobby_passive_"))
+            pw = MJCFParser.from_file(path).create_world()
+            [(root_name, base_joints)] = gone.items() if gone else [(next(b for b in pw.bodies if b is not pw.root).name.name, [])]
+            world.merge_world_at_pose(pw, _tf(x, y, z, yaw))
+            body = next(b for b in world.bodies if b.name.name == root_name)
+            self.passive_root[n] = (body, base_joints, (x, y, z, yaw))
+        if self.avoid is not None:
+            from semantic_digital_twin.collision_checking.collision_rules import AvoidExternalCollisions
+            for n, r in self.r.items():  # (not its root and the link on it: they stand on the table)
+                S = self.S[n]
+                skip = {S["root"]} | {c.child.name.name for c in world.connections if c.parent.name.name == S["root"]}
+                links = {b for b in r.bodies if b.name.name not in skip} if hasattr(r, "bodies") else None
+                with world.modify_world():
+                    world.collision_manager.add_default_rule(AvoidExternalCollisions(
+                        buffer_zone_distance=float(self.avoid), violated_distance=0.0, robot=r,
+                        **({"body_subset": links} if links else {})))
         self.world, self.body, self.free_parent, self.piece = world, {}, {}, {}
         for o, model in self.objects.items():
             ow = MJCFParser.from_file(ASSETS + model.removeprefix("mjcf_assets/")).create_world()
@@ -968,6 +1096,24 @@ class Scene:
                     except Exception:
                         pass
         w.notify_state_change()
+        for n, (body, gone, (x, y, z, yaw)) in self.passive_root.items():  # (a passive robot's base: where its joints have it)
+            q = (joints or {}).get(n) or {}
+            if not gone or not q:
+                continue
+            T = _tf(x, y, z, yaw).to_np()
+            for name, kind, axis in gone:
+                v, a = float(q.get(name, 0.0)), np.array(axis) / np.linalg.norm(axis)
+                M = np.eye(4)
+                if kind == "slide":
+                    M[:3, 3] = a * v
+                else:
+                    K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+                    M[:3, :3] = np.eye(3) + math.sin(v) * K + (1 - math.cos(v)) * K @ K
+                T = T @ M
+            qw, qx, qy, qz = _mat_to_quat(T[:3, :3])
+            with w.modify_world():
+                body.parent_connection.origin = HomogeneousTransformationMatrix.from_xyz_quaternion(
+                    *T[:3, 3], qx, qy, qz, qw, reference_frame=w.root)
         yaw = self.robots[robot][1][3] if robot else 0.0
         for o, pose in (poses or {}).items():
             if pose is None or o not in self.body:
@@ -1132,6 +1278,8 @@ class Scene:
             self.pick_pitch = None
             if tcp:  # (turned: pick_grasp_turned's)
                 g, self.pick_pitch = self.pick_grasp_turned(robot, obj, g, tcp)
+            else:  # (from above: the hand turned least)
+                g = _grasp_nearest_hand(self.world, S, self.objects[obj], self.body[obj], g)
             if "fixed_jaw" in S:  # (as Task.node)
                 d = g.width_along_closing_axis / 2 + S["fixed_jaw"]
                 M = g.grasp_pose.to_np() @ np.array([[1, 0, 0, 0], [0, 1, 0, -d], [0, 0, 1, 0], [0, 0, 0, 1.0]])
@@ -1145,10 +1293,11 @@ class Scene:
             # (turned as the robot's base is: in Task's world, the base's frame, no turn; tcp: so the TCP is so)
             yaw = self.robots[robot][1][3]
             via = None
-            if tcp == "any":  # (any turn: PlaceAnyTurn; where the TCP goes: as if the object were turned as the base is)
+            if tcp in ("any", "level"):  # (any turn: PlaceAnyTurn; where the TCP goes: as if the object were turned as the base
+                # is; "level": the object level too, PlaceLevel)
                 goal = HomogeneousTransformationMatrix.from_xyz_rpy(*[float(v) for v in target[:3]], 0.0, 0.0, yaw,
                                                                     reference_frame=self.world.root).pose
-                return PlaceAnyTurn(**{**kwargs(PlaceAction), "object_designator": self.piece[obj], "target_location": goal})
+                return (PlaceLevel if tcp == "level" else PlaceAnyTurn)(**{**kwargs(PlaceAction), "object_designator": self.piece[obj], "target_location": goal})
             if tcp:
                 R, Rt, p_tool = self.tcp_goal_turn(robot, obj, target, tcp)
                 w_, x_, y_, z_ = _mat_to_quat(R)
@@ -1181,7 +1330,7 @@ class Scene:
             ctrl.append([round(float(world.state[d].position) * k, 5) for d, k in zip(dofs, scale)])
         sample()
         ex = KinematicallySimulatedPlanExecutor(StatechartContext.with_extensions(world, [RobotAccess(self.r[robot])]),
-                                                extensions=_live_extensions(world))
+                                                extensions=_live_extensions(world), collision_avoidance=self.avoid is not None)
         tick = ex.tick
 
         def ticked(*a, **kw):
@@ -1213,15 +1362,17 @@ def _listed(n):
     return n if isinstance(n, list) else [n]
 
 
-def scene_start(robots, joints, objects, poses, env=(), live=True):
+def scene_start(robots, joints, objects, poses, env=(), live=True, passive=None, avoid=None):
     """CRAM's world for scene_act(): `robots` {name: [model, x, y, z, yaw]} (each a
     model of ROBOTS, its base's pose in the lobby), their `joints` {name: {joint:
-    position}}, `objects` {name: model} at `poses` {name: pose} (as start's), `env`
-    (as start's), `live` (as start's)."""
+    position}} (a passive robot's too), `objects` {name: model} at `poses` {name: pose}
+    (as start's), `env` (as start's), `live` (as start's), `passive` and `avoid`
+    (Scene's: robots CRAM does not control, at their spawn poses; collision avoidance,
+    the distance kept)."""
     global SCENE
     t0 = time.time()
     try:
-        SCENE = Scene(robots, objects, env)
+        SCENE = Scene(robots, objects, env, passive, avoid)
         SCENE.build(joints, poses)
         return Reply(ok=True, secs=round(time.time() - t0, 2), objects={o: SCENE.obj_in_lobby(o) for o in SCENE.objects},
                      **_live_serve(SCENE.world, live))
@@ -1244,12 +1395,14 @@ def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, gr
     0.05}; over tuning; one it does not have: an error). tcp: a place's, how the TCP
     holding the object is turned there (Scene.tcp_goal_turn: e.g. ["out", "side"]: level,
     pointing away from the base, the jaws closing across; "any": however the arm gets
-    there, only the TCP's position a goal (PlaceAnyTurn); none: as it held it, the
+    there, only the TCP's position a goal (PlaceAnyTurn); "level": the object put down
+    level, where it goes and its axis most upright now upright its goals (PlaceLevel: an arm
+    of 5 joints gets there only pitched as at the pick); none: as it held it, the
     object turned as the base is); a pick's, how its grasp is turned
     (Scene.pick_grasp_turned: e.g. ["out:45", "side"], from the base 45 degrees
     down; none: the object's own, from above; a list of them, e.g. [["out:30", "side"],
-    None]: each tried in turn, the first CRAM plans). Returns act()'s Reply (obj: where CRAM has
-    `obj` after it; pitch: a turned pick's, in degrees down)."""
+    None]: each tried in turn, the first CRAM plans; a place's too, e.g. ["level", "any"]). Returns act()'s Reply (obj: where CRAM has
+    `obj` after it; pitch: a turned pick's, in degrees down; tcp: the one planned)."""
     t0 = time.time()
     if SCENE is None:
         return Reply(ok=False, error="no scene: scene_start(...) first")
@@ -1257,8 +1410,9 @@ def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, gr
         released = bool(obj) and held is False and SCENE.holder(obj) == robot
         if released:
             SCENE.release(obj)
-        # a pick's tcp: one, or several to try in turn ([[...], [...], None]: the first CRAM plans)
-        tries = tcp if action == "pick" and isinstance(tcp, list) and tcp and all(t is None or isinstance(t, list) for t in tcp) else [tcp]
+        # a pick's or a place's tcp: one, or several to try in turn ([[...], [...], None], ["level", "any"]: the first CRAM plans)
+        several = all(t is None or isinstance(t, list) or (action == "place" and t in ("any", "level")) for t in tcp or [0])
+        tries = tcp if action in ("pick", "place") and isinstance(tcp, list) and tcp and several else [tcp]
         for n, t in enumerate(tries):
             SCENE.sync(joints, poses, robot)  # (anew: a failed plan leaves CRAM's robot where it stopped)
             SCENE.pick_pitch = None
@@ -1272,7 +1426,7 @@ def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, gr
         return Reply(ok=True, actuators=acts, joints=[S["ctrl"][a] for a in acts], dt=dt, ctrl=ctrl,
                      gripper=SCENE.gripper(robot, acts), held=bool(obj) and SCENE.holder(obj) == robot,
                      obj=obj and SCENE.obj_in_lobby(obj), released=released, secs=round(time.time() - t0, 2),
-                     pitch=SCENE.pick_pitch and round(SCENE.pick_pitch))
+                     pitch=SCENE.pick_pitch and round(SCENE.pick_pitch), tcp=t)
     except Exception as e:
         return _failed(e)
 

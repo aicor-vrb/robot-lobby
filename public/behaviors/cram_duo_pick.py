@@ -25,19 +25,19 @@ TOP = 0.725                  # its top (m): the arms and the cube on it
 TABLE2_AT = (-0.8, 0.0)      # a second table, the Panda's, beside the first (at the origin)
 PANDA_AT = (-0.6, 0.0)
 SO101_AT = (0.38, 0.0)
-START = (SO101_AT[0] - 0.2, SO101_AT[1] - 0.15)  # the cube's at first: 20 cm before the SO-ARM101, 15 cm to its left
+START = (SO101_AT[0] - 0.25, SO101_AT[1] - 0.2)  # the cube's at first: 20 cm before the SO-ARM101, 15 cm to its left
 THINGS = [(TABLE, 0.0, 0.0, 0.0), (TABLE, *TABLE2_AT, 0.0), (PANDA, *PANDA_AT, 0.0, TOP), (ARM, *SO101_AT, math.pi, TOP), (CUBE, *START, 0.0, TOP)]
 # where the SO-ARM101 puts the cube's centre (m, in the world): 30 cm straight before it, its TCP turned
 # however it gets there (HANDOFF_TCP: lobby_cram.scene_act's tcp, "any": only where the TCP is a goal;
 # e.g. ["out", "-side", [0.05, 0.1]]: level, pointing away, only 36 to 40 cm away)
-HANDOFF = (SO101_AT[0] - 0.3, SO101_AT[1] + 0.15, TOP + 0.035)
+HANDOFF = (SO101_AT[0] - 0.4, SO101_AT[1], TOP + 0.2)
 HANDOFF_TCP = "any"
 # how the SO-ARM101's TCP picks the cube up (lobby_cram.scene_act's tcp: each tried in turn, the first CRAM plans):
 # from above (None) where it gets there so (some 16 to 25 cm before it), else tilted, along its own line out to the
 # cube ("out:30": 30 degrees down, steeper where the cube is turned: its jaws closing square to a face, tilted no
 # more than 10 degrees), the fixed jaw on its left ("side") or right ("-side"): out to some 33 cm
-SO101_PICK_TCP = [None, ["out:30", "side"], ["out:30", "-side"], ["out:50", "side"]]
-TARGET = (*START, TOP + 0.035)  # where the Panda puts it: back where it started, for the SO-ARM101 to take again
+SO101_PICK_TCP = [None, ["out:30", "-side"], ["out:50", "side"]]
+TARGET = (*START, TOP + 0.15)  # where the Panda puts it: back where it started, for the SO-ARM101 to take again
 # each arm's: grasp_height (m over the cube's bottom: CRAM's ShapeSortingPiece, see cram_panda_pick.py and
 # cram_so101_pick.py), fingers_still (its fingers moving less than this in a tick: still; m, a jaw: rad) and
 # tuning (CRAM's PickUpAction's and PlaceAction's parameters, over lobby_cram.ROBOTS': the Panda lifts the cube
@@ -61,6 +61,8 @@ SETTLE = 10                  # steps after the last for the arm to get there
 TRIES = 50                    # picks, and picks-and-places, at most
 NOSLIP = 10                  # the noslip post-pass's iterations (a held cube slips less)
 CONE = "pyramidal"           # the friction cone
+CHECK = False                # each action's outcome checked (a pick held, a place on its target; the cube watched while it plays):
+                             # a failed one tried again; off: each action done once CRAM's plan has played (only CRAM failing to plan fails)
 LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
 SYNC = 60                    # a server's world: its states a second (World panel's Sync rate; fresher, the arm's lag judged better)
 plan = {}                    # the lobby's names: "panda", "so101", "table", "cube"
@@ -224,9 +226,9 @@ class Act(py_trees.behaviour.Behaviour):
             i += 1
         send(i)
         # watching it
-        if self.action == "pick" and opened(step[gi]) and math.dist(cube()[:3], self.cube0[:3]) > MOVED:
+        if CHECK and self.action == "pick" and opened(step[gi]) and math.dist(cube()[:3], self.cube0[:3]) > MOVED:
             return self.fail("the cube moved before the grasp")  # (fingers still open)
-        if (self.held and self.action == "place" and not opened(step[gi]) and not held(self.who)
+        if (CHECK and self.held and self.action == "place" and not opened(step[gi]) and not held(self.who)
                 and math.dist(cube()[:3], self.target) > NEAR):  # (before the release; down on the target already: as good)
             return self.fail("the cube slipped out of the fingers")
         if not done:
@@ -237,9 +239,9 @@ class Act(py_trees.behaviour.Behaviour):
             c, p, q = cube(), tcp(self.who), joints(self.who)
             print(f"pick: the cube {[round(a - b, 3) for a, b in zip(c[:3], p)]} from the TCP, tilted "
                   f"{math.degrees(math.acos(min(1, 1 - 2 * (c[4] ** 2 + c[5] ** 2)))):.0f} deg, {finger} {q.get(finger, 0):.3f}")
-            if not held(self.who):
+            if CHECK and not held(self.who):
                 return self.fail("the grasp missed")
-        if self.action == "place":  # once the cube is at rest (let go over the place, it falls)
+        if CHECK and self.action == "place":  # once the cube is at rest (let go over the place, it falls)
             c = cube()
             if self.t_out is None:
                 self.t_out, self.last = now, c
