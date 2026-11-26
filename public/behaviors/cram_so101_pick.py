@@ -37,6 +37,7 @@ SETTLE = 10                  # steps after the last for the arm to get there
 TRIES = 10                    # picks, and picks-and-places, at most
 NOSLIP = 10                  # the noslip post-pass's iterations (a held cube slips less)
 CONE = "pyramidal"           # the friction cone
+LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
 SYNC = 60                    # a server's world: its states a second (World panel's Sync rate; fresher, the arm's lag judged better)
 plan = {}                    # the arm's and the cube's names
 
@@ -81,7 +82,7 @@ def start_cell():
     """CRAM's world from the lobby's: the arm at its base, the cube, the table."""
     p, t = lobby.pose(plan["arm"]), lobby.pose(plan["table"])
     return lobby.cram_call("start", ARM, [p["x"], p["y"], TOP, p["yaw"]], joints(), CUBE, cube(), grasp_height=GRASP_HEIGHT,
-                           env=[[TABLE, t["x"], t["y"], 0.0, t["yaw"]]])
+                           env=[[TABLE, t["x"], t["y"], 0.0, t["yaw"]]], live=LIVE)
 
 
 class Act(py_trees.behaviour.Behaviour):
@@ -124,7 +125,7 @@ class Act(py_trees.behaviour.Behaviour):
                 return self.fail("CRAM: " + str(v.get("error") or r.get("error")).strip())  # (all of it: the row's tooltip)
             self.traj, self.k, self.t, self.since, self.hold, self.fingers = v, 0.0, lobby.time(), lobby.time(), 0.0, None
             self.prev, self.iv = lobby.time(), TICK
-            note = " (CRAM's world built anew: the lobby's arm does not hold the cube)" if v["rebuilt"] else ""
+            note = " (CRAM let go of the cube: the lobby's arm does not hold it)" if v.get("released") else ""
             print(f'{self.action}: {len(v["ctrl"])} steps, planned in {v["secs"]} s{note}')
         t, now = self.traj, lobby.time()
         ctrl, n = t["ctrl"], len(t["ctrl"])
@@ -213,7 +214,7 @@ spawn = lobby.Spawn("SO-ARM101 and cube", THINGS)
 pick = py_trees.composites.Sequence("park, pick", memory=True, children=[Act("park"), Act("pick")])
 root = py_trees.composites.Sequence("Pick and place by CRAM", memory=True, children=[
     spawn,
-    lobby.Cram(),
+    lobby.Cram(restart=True),  # (a fresh CRAM kernel: what earlier runs built goes)
     Ready("Ready"),
     lobby.CramRun("CRAM's world", start_cell),
     py_trees.decorators.Retry("pick and place", py_trees.composites.Sequence("transport", memory=True, children=[

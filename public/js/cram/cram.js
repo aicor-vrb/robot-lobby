@@ -12,6 +12,10 @@
 // lobby_cram.py run in it (CRAM's imports, pick_and_place; ~12 s the first
 // time).
 //
+// restart(): the cram kernel restarted (a fresh process: the worlds and the
+// memory earlier runs left go), then start() again; state().restarts counts
+// the restarts done.
+//
 // run(code): a cell; resolves with {ok, value (the cell's application/json
 // value, else its text/plain), stdout, error}.
 
@@ -112,10 +116,12 @@ class Cram {
     this.session = null;  // {base, token, client}
     this.kernel = null;
     this.starting = null;
+    this.restarting = null;
+    this.restarts = 0;  // restart()s done (lobby.Cram(restart=True) waits for its own)
   }
 
   state() {
-    return { phase: this.phase, message: this.message, error: this.error, url: this.session?.base ?? null };
+    return { phase: this.phase, message: this.message, error: this.error, url: this.session?.base ?? null, restarts: this.restarts };
   }
 
   status(phase, message = '') {
@@ -145,6 +151,24 @@ class Cram {
       (err) => { this.error = err.message; this.status('failed', err.message); throw err; },
     ).finally(() => { this.starting = null; });
     return this.starting;
+  }
+
+  // The cram kernel restarted (its process anew: nothing earlier runs built
+  // stays), then ready as start() has it; a session not connected yet: started.
+  restart() {
+    this.restarting ??= (async () => {
+      await this.starting?.catch(() => {});
+      const k = this.kernel;
+      if (k && !k.closed && this.session) {
+        this.status('restarting', 'the CRAM kernel (a fresh process)');
+        this.kernel = null;
+        k.onclose = null;
+        k.ws.close();
+        await this.api(`kernels/${k.id}/restart`, 'POST');
+      }
+      await this.start();
+    })().catch(() => {}).finally(() => { this.restarts += 1; this.restarting = null; });
+    return this.restarting;
   }
 
   async connect() {

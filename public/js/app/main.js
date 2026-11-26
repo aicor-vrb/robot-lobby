@@ -815,6 +815,7 @@ class App {
     this.controllers = [];  // the robots' switched-on controllers (a policy, BaseController, IkController), ticked every CONTROL_DT
     this.nextControl = 0;   // sim time of the next policy tick
     this.stepping = null;   // the pending advance(), if any
+    this.hold = null;       // sim time the world is not stepped past (a controller in lockstep with it: cram/lockstep.js), or null
     this.perturb = new Perturb(this);  // double-click selection, Shift+drag force
     this.panel = null;                 // StagePanel, set by the page
     this.teleop = null;                // TeleopPanel, set by the page
@@ -2228,7 +2229,8 @@ class App {
     const { mujoco, model, data } = this;
     const valid = () => this.data === data;
     const speed = this.physics.speed;
-    const target = speed ? (performance.now() - this.simStart) / 1000 * speed : Infinity;
+    const wall = speed ? (performance.now() - this.simStart) / 1000 * speed : Infinity;
+    const target = Math.min(wall, this.hold ?? Infinity);  // (held: no further than that, till the controller lets it on)
     const t0 = performance.now();
     while (data.time < target && performance.now() - t0 < 20) {
       if (this.controllers.length && data.time >= this.nextControl - 1e-9) {
@@ -2241,7 +2243,7 @@ class App {
       this.drive.override(data);  // ROS joint commands taking over (drive.js)
       mujoco.mj_step(model, data);
     }
-    if (data.time < target) this.resync();  // slower than asked: let it slip
+    if (data.time < target || (this.hold != null && data.time < wall)) this.resync();  // slower than asked (or held): let it slip
     this.syncTransforms();
   }
 

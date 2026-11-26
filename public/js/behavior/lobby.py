@@ -68,8 +68,8 @@ go; no quat: its orientation kept), set_gripper(robot, chain, amount) (0
 open, 1 closed); chain: a name, an index, or None for a robot with one.
 Joints directly: set_actuators(robot, {actuator: target}, ramp=0) (the IK
 off; ramp: reached linearly over that many s).
-CRAM (a kernel in a cramera Binder session, public/js/cram/): Cram() (the
-link ready: RUNNING while the session starts), CramRun(name, code,
+CRAM (a kernel in a cramera Binder session, public/js/cram/): Cram(restart=False) (the
+link ready: RUNNING while the session starts; restart: its kernel restarted first), CramRun(name, code,
 on_result=None) (a cell; its value in .result), cram_call(function, *args,
 **kwargs) (such a cell's code), cram_run(code) / cram_result(id) (a cell
 without a behaviour: None until it is done), cram_state(), cram_live_url() (the
@@ -514,19 +514,48 @@ def cram_result(job):
   return None if out is None or out is jsnull else json.loads(out)
 
 
+def cram_step(robot, setup, body):
+  """Runs the action lobby_cram.step_start set up (`setup`: its reply) in
+  lockstep with the physics (cram/lockstep.js): CRAM's controller ticks, its
+  command is `robot`'s actuators' targets, the physics runs one control
+  period (held there till the next command: slower than real time), `body`
+  (the object CRAM follows) is read back, the next tick. Returns its id, for
+  cram_step_state and cram_step_stop. Local physics only."""
+  return lobby_js.cram_step(str(robot), json.dumps(setup), str(body))
+
+
+def cram_step_state(job):
+  """cram_step's `job`: {phase ('running', 'done': CRAM's plan over, 'failed':
+  the loop broke off (error), 'stopped'), ticks, sim (s simulated), wall (s),
+  failure (why CRAM's plan failed; None: it succeeded), error}."""
+  return json.loads(lobby_js.cram_step_state(job))
+
+
+def cram_step_stop(job):
+  """Stops cram_step's `job` (the physics let on)."""
+  lobby_js.cram_step_stop(job)
+
+
 class Cram(py_trees.behaviour.Behaviour):
   """Sees that the CRAM link is ready: RUNNING while it starts (a new Binder
   session: about a minute; loading CRAM in its kernel: some 12 s), FAILURE
-  if it cannot."""
+  if it cannot. restart: the CRAM kernel restarted first (a fresh process:
+  the worlds earlier runs built, and the memory they hold, go; CRAM loaded
+  again)."""
 
-  def __init__(self, name='CRAM'):
+  def __init__(self, name='CRAM', restart=False):
     super().__init__(name)
+    self.restart = restart
 
   def initialise(self):
-    lobby_js.cram_start()
+    self.restarts = cram_state().get('restarts', 0) if self.restart else None  # (done before this one's)
+    lobby_js.cram_start(bool(self.restart))
 
   def update(self):
     s = cram_state()
+    if self.restarts is not None and s.get('restarts', 0) <= self.restarts:
+      self.feedback_message = s['message'] or 'restarting the CRAM kernel'
+      return Status.RUNNING
     if s['phase'] == 'ready':
       self.feedback_message = s['url'] or ''
       return Status.SUCCESS

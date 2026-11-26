@@ -8,6 +8,7 @@
 
 import { FAILURE, IDLE, POLL_MS, RUNNING, SUCCESS, context, due, leaf } from './bt.js';
 import { every } from '../app/ticker.js';
+import { Lockstep } from '../cram/lockstep.js';
 
 const VENDOR = new URL('../../vendor/pyodide/', import.meta.url);
 const WHEEL = 'py_trees-2.6.0-py2.py3-none-any.whl';
@@ -192,7 +193,7 @@ export function loadPython(onProgress) {
       },
       // The CRAM link (cram/cram.js): cram_run(code) -> an id, cram_result(id)
       // -> null while it runs, then JSON {ok, value, stdout, error}.
-      cram_start: () => { cramLink().then((c) => c.start()).catch(() => {}); },
+      cram_start: (restart) => { cramLink().then((c) => (restart ? c.restart() : c.start())).catch(() => {}); },
       cram_state: () => JSON.stringify(cramState ? cramState.state() : { phase: 'off', message: '', error: null, url: null }),
       cram_run: (code) => {
         const id = ++cramJobs.n;
@@ -201,6 +202,19 @@ export function loadPython(onProgress) {
           .then((r) => cramJobs.out.set(id, r), (err) => cramJobs.out.set(id, { ok: false, error: err.message }));
         return id;
       },
+      // One CRAM action in lockstep with the physics (cram/lockstep.js):
+      // cram_step(robot, setup (lobby_cram.step_start's reply, JSON), body)
+      // -> an id; cram_step_state(id) -> JSON {phase, ticks, sim, wall,
+      // failure, error}; cram_step_stop(id).
+      cram_step: (name, setup, body) => {
+        const r = robotOf(name) ?? fail(`no robot ${name}`), id = ++cramJobs.n;
+        const step = new Lockstep(world.app, cramState ?? fail('no CRAM link'), r, JSON.parse(String(setup)), String(body));
+        cramSteps.set(id, step);
+        step.run();
+        return id;
+      },
+      cram_step_state: (id) => JSON.stringify((cramSteps.get(id) ?? fail(`no CRAM step ${id}`)).state()),
+      cram_step_stop: (id) => { cramSteps.get(id)?.stop(); cramSteps.delete(id); },
       cram_result: (id) => {
         const r = cramJobs.out.get(id);
         if (r === undefined) fail(`no CRAM run ${id}`);
@@ -229,6 +243,7 @@ const fail = (msg) => { throw new Error(msg); };
 let cramState = null;
 const cramLink = () => import('../cram/cram.js').then((m) => (cramState = m.cram));
 const cramJobs = { n: 0, out: new Map() };
+const cramSteps = new Map();  // cram_step's: id -> Lockstep
 // Asks the user first when the tree's starter wants that (the Agent's trees);
 // declined: an error, the tree fails.
 const ask = (what) => { if (world?.confirm && !world.confirm(what)) fail('the user declined'); };

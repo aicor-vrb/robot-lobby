@@ -30,16 +30,24 @@ THINGS = [(TABLE, 0.0, 0.0, 0.0), (TABLE, *TABLE2_AT, 0.0), (PANDA, *PANDA_AT, 0
 # where the SO-ARM101 puts the cube's centre (m, in the world): 30 cm straight before it, its TCP turned
 # however it gets there (HANDOFF_TCP: lobby_cram.scene_act's tcp, "any": only where the TCP is a goal;
 # e.g. ["out", "-side", [0.05, 0.1]]: level, pointing away, only 36 to 40 cm away)
-HANDOFF = (SO101_AT[0] - 0.3, SO101_AT[1], TOP + 0.025)
+HANDOFF = (SO101_AT[0] - 0.3, SO101_AT[1] + 0.15, TOP + 0.035)
 HANDOFF_TCP = "any"
-TARGET = (*START, TOP + 0.025)  # where the Panda puts it: back where it started, for the SO-ARM101 to take again
+# how the SO-ARM101's TCP picks the cube up (lobby_cram.scene_act's tcp: each tried in turn, the first CRAM plans):
+# from above (None) where it gets there so (some 16 to 25 cm before it), else tilted, along its own line out to the
+# cube ("out:30": 30 degrees down, steeper where the cube is turned: its jaws closing square to a face, tilted no
+# more than 10 degrees), the fixed jaw on its left ("side") or right ("-side"): out to some 33 cm
+SO101_PICK_TCP = [None, ["out:30", "side"], ["out:30", "-side"], ["out:50", "side"]]
+TARGET = (*START, TOP + 0.035)  # where the Panda puts it: back where it started, for the SO-ARM101 to take again
 # each arm's: grasp_height (m over the cube's bottom: CRAM's ShapeSortingPiece, see cram_panda_pick.py and
 # cram_so101_pick.py), fingers_still (its fingers moving less than this in a tick: still; m, a jaw: rad) and
 # tuning (CRAM's PickUpAction's and PlaceAction's parameters, over lobby_cram.ROBOTS': the Panda lifts the cube
 # 20 cm, and comes down onto the place from there, over the SO-ARM101 parked beside it)
 ARMS = {"panda": {"grasp_height": 0.045, "fingers_still": 0.0003, "tuning": {"retreat_distance": 0.2}},
         "so101": {"grasp_height": 0.03, "fingers_still": 0.003, "tuning": {}}}
-NEAR = 0.02                  # m: a place is done with the cube this near its target
+NEAR = 0.02                  # m: the cube this near its target while the fingers still hold it: down there already (no slip)
+PLACED = 0.04                # m: a place is done with the cube, at rest on the table, this near its target (across the table:
+                             # the height left out, a cube let go over the place falls; the next pick starts from where it lies)
+ON_TABLE = TOP + 0.025       # m: the cube's centre at rest on the table (its half size 2.5 cm; on any face)
 HELD = 0.04                  # m: the cube this near the TCP (between the fingers): held
 MOVED = 0.02                 # m: the cube moved this far during a pick, before the fingers close: start again
 REST = 0.002                 # m: the cube moving less than this in a tick (0.1 s) is at rest
@@ -50,9 +58,10 @@ LAG = 0.05                   # rad: the playback waits whenever the arm is this 
 GRIP = 0.3                   # s (simulated): after the gripper moved, the playback waits at least this long
 NET = 0.03                   # s (wall): about how late a server's state arrives here, and a command there (networked)
 SETTLE = 10                  # steps after the last for the arm to get there
-TRIES = 5                    # picks, and picks-and-places, at most
+TRIES = 50                    # picks, and picks-and-places, at most
 NOSLIP = 10                  # the noslip post-pass's iterations (a held cube slips less)
 CONE = "pyramidal"           # the friction cone
+LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
 SYNC = 60                    # a server's world: its states a second (World panel's Sync rate; fresher, the arm's lag judged better)
 plan = {}                    # the lobby's names: "panda", "so101", "table", "cube"
 
@@ -104,7 +113,7 @@ def start_cell():
     tables = [lobby.pose(plan[t]) for t in ("table", "table2")]
     robots = {who: [model, (p := lobby.pose(plan[who]))["x"], p["y"], TOP, p["yaw"]] for who, model in (("panda", PANDA), ("so101", ARM))}
     return lobby.cram_call("scene_start", robots, all_joints(), {"cube": CUBE}, {"cube": cube()},
-                           env=[[TABLE, t["x"], t["y"], 0.0, t["yaw"]] for t in tables])
+                           env=[[TABLE, t["x"], t["y"], 0.0, t["yaw"]] for t in tables], live=LIVE)
 
 
 class Act(py_trees.behaviour.Behaviour):
@@ -112,7 +121,7 @@ class Act(py_trees.behaviour.Behaviour):
     lobby's state once the cube is at rest, played back, watched while it
     plays, its outcome checked. params: CRAM's action's own parameters
     (PickUpAction's, PlaceAction's, e.g. lift_linear_velocity=0.05), over
-    ARMS' tuning; tcp: a place's, how the TCP is turned there
+    ARMS' tuning; tcp: a pick's or a place's, how the TCP is turned there
     (lobby_cram.scene_act's)."""
 
     def __init__(self, who, action, target=None, tcp=None, **params):
@@ -120,7 +129,7 @@ class Act(py_trees.behaviour.Behaviour):
         self.who, self.action, self.target, self.tcp, self.params = who, action, target, tcp, params
 
     def initialise(self):
-        self.job = self.traj = None
+        self.job = self.traj = self.t_out = None
         self.last, self.t_rest = cube(), lobby.time()
         self.feedback_message = "waiting for the cube to rest"
 
@@ -153,8 +162,9 @@ class Act(py_trees.behaviour.Behaviour):
                 return self.fail("CRAM: " + str(v.get("error") or r.get("error")).strip())  # (all of it: the row's tooltip)
             self.traj, self.k, self.t, self.since, self.hold, self.fingers = v, 0.0, lobby.time(), lobby.time(), 0.0, None
             self.prev, self.iv = lobby.time(), TICK
-            note = " (CRAM's world built anew: the lobby's arm does not hold the cube)" if v["rebuilt"] else ""
-            print(f'{self.action}: {len(v["ctrl"])} steps, planned in {v["secs"]} s{note}')
+            note = " (CRAM let go of the cube: the lobby's arm does not hold it)" if v.get("released") else ""
+            tilt = f', {v["pitch"]} deg down' if v.get("pitch") else ""
+            print(f'{self.action}: {len(v["ctrl"])} steps, planned in {v["secs"]} s{tilt}{note}')
         t, now = self.traj, lobby.time()
         ctrl, n = t["ctrl"], len(t["ctrl"])
         k = min(int(self.k), n - 1)
@@ -229,9 +239,22 @@ class Act(py_trees.behaviour.Behaviour):
                   f"{math.degrees(math.acos(min(1, 1 - 2 * (c[4] ** 2 + c[5] ** 2)))):.0f} deg, {finger} {q.get(finger, 0):.3f}")
             if not held(self.who):
                 return self.fail("the grasp missed")
-        if self.action == "place":
-            off = math.dist(cube()[:3], self.target)
-            if held(self.who) or off > NEAR:
+        if self.action == "place":  # once the cube is at rest (let go over the place, it falls)
+            c = cube()
+            if self.t_out is None:
+                self.t_out, self.last = now, c
+                self.feedback_message = "waiting for the cube to rest"
+                return Status.RUNNING
+            moving = math.dist(c[:3], self.last[:3]) > REST
+            self.last = c
+            if moving and now - self.t_out < WAIT:
+                return Status.RUNNING
+            off = math.dist(c[:2], self.target[:2])
+            if held(self.who):
+                return self.fail("the cube still in the fingers")
+            if abs(c[2] - ON_TABLE) > 0.01:
+                return self.fail(f"the cube not on the table (its centre at {c[2]:.3f} m)")
+            if off > PLACED:
                 return self.fail(f"the cube {off * 100:.1f} cm from the target")
             print(f"place: the cube {off * 100:.1f} cm from the target")
         self.feedback_message = "done"
@@ -259,13 +282,13 @@ def transport(who, target, pick=None, place=None):
 spawn = lobby.Spawn("Panda, SO-ARM101 and cube", THINGS)
 root = py_trees.composites.Sequence("Hand over by CRAM", memory=True, children=[
     spawn,
-    lobby.Cram(),
+    lobby.Cram(restart=True),  # (a fresh CRAM kernel: what earlier runs built goes)
     Ready("Ready"),
     lobby.CramRun("CRAM's world", start_cell),
     Act("panda", "park"),
     # round and round, till a transport fails all its tries (or the tree is stopped)
     py_trees.decorators.Repeat("for ever", py_trees.composites.Sequence("round", memory=True, children=[
-        transport("so101", HANDOFF, place={"tcp": HANDOFF_TCP}),
+        transport("so101", HANDOFF, pick={"tcp": SO101_PICK_TCP}, place={"tcp": HANDOFF_TCP}),
         transport("panda", TARGET),
     ]), num_success=-1),
 ])

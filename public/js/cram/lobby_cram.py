@@ -43,11 +43,13 @@ from semantic_digital_twin.world_description.world_entity import Body
 from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Point3, Pose, Vector3
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import KinematicallySimulatedPlanExecutor
-from coraplex.robot_plans.mixins import HasApproachesGraspPoses
+from coraplex.robot_plans import mixins as _mixins
+from coraplex.robot_plans.mixins import HasApproachesGraspPoses, MovesToolCenterPoint
 from coraplex.robot_plans.actions.core.pick_up import PickUpAction
 from coraplex.robot_plans.actions.core.placing import PlaceAction
 from coraplex.robot_plans.actions.core.robot_body import MoveManipulatorAction, ParkArmsAction
 from cramph.composites import Sequence
+from giskardpy.motion_statechart.tasks.align_planes import AlignPlanes
 from giskardpy.motion_statechart.tasks.cartesian_tasks import CartesianPosition
 from cramph.context import StatechartContext
 from cramph.statechart import Statechart
@@ -104,6 +106,52 @@ class PlaceAnyTurn(PlaceAction):
         return CartesianPosition(root_link=root, tip_link=tip, goal_point=target.position,
                                  threshold=self.position_threshold)
 
+# A pick turned by Scene.pick_grasp_turned (its grasp marked lobby_free_approach): each of
+# its TCP goals (over the grasp, onto it, held there while the gripper closes, lifted) only
+# where the TCP is and how its closing axis lies (giskard's CartesianPosition and
+# AlignPlanes: 5 constraints, as many as an arm of 5 joints has), the approach however
+# the arm gets there. A full pose it can seldom get to exactly, and giskard stops short of
+# one it cannot (MotionMadeNoProgress).
+def _reach_closing_axis(reach_target):
+    def reach(self, target, root, tip):
+        grasp = getattr(self, "grasp", None)
+        if not getattr(grasp, "lobby_free_approach", False):
+            return reach_target(self, target, root, tip)
+        ee = self.arm.end_effector
+        k_tip = ee.closing_axis.to_np()[:3]
+        k_goal = target.to_np()[:3, :3] @ k_tip
+        return _mixins.Parallel(nodes=[
+            CartesianPosition(root_link=root, tip_link=tip, goal_point=target.position, threshold=self.position_threshold),
+            AlignPlanes(root_link=root, tip_link=tip, goal_normal=Vector3(*k_goal, reference_frame=target.reference_frame),
+                        tip_normal=Vector3(*k_tip, reference_frame=tip), threshold=self.orientation_threshold),
+        ], name="CartesianPositionAndClosingAxis")
+    reach.original = reach_target
+    return reach
+
+
+_rt = MovesToolCenterPoint._reach_target  # (this file run again: patched anew, from CRAM's own)
+MovesToolCenterPoint._reach_target = _reach_closing_axis(getattr(_rt, "original", _rt))
+
+
+# A place whose object no gripper holds in CRAM's world model, where a pick of an earlier
+# action has it: in lockstep with the lobby's physics nothing is put under the gripper
+# (contact carries it) and each action is a statechart of its own, so the place finds no
+# pick before it in its own (coraplex's: a pick and its place in one plan). It holds the
+# object by that pick's grasp (pick_grasp: (arm, grasp), Task.node's), as coraplex's
+# place does by the pick it finds before it.
+@dataclass(eq=False, repr=False, kw_only=True)
+class PlaceAfterPick(PlaceAction):
+    pick_grasp: object = None
+
+    def _holding_arm_and_grasp(self):
+        try:
+            return super()._holding_arm_and_grasp()
+        except Exception as e:
+            if type(e).__name__ != "ObjectIsNotHeld" or self.pick_grasp is None:
+                raise
+            return self.pick_grasp
+
+
 DT = 0.05  # s: the kinematic executor's control step, if it does not say
 
 # The robots CRAM can drive here, by the lobby's model path. tcp: a body made for the
@@ -144,7 +192,7 @@ ROBOTS = {
         "tips": [["lobby_fixed_tip", "gripper", [-0.0081, 0, -0.101]],  # (the jaws' tip spheres)
                  ["lobby_moving_tip", "moving_jaw_so101_v1", [-0.012, -0.078, 0.0192]]],
         "fixed_jaw": 0.002,
-        "open": {"gripper": 0.8}, "closed": {"gripper": -0.17},
+        "open": {"gripper": 1.5}, "closed": {"gripper": -0.17},
         "approach": "x", "closing": "z",
         "ctrl": {j: [j, 1.0] for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")},
         "gripper": "gripper",
@@ -378,6 +426,7 @@ class Task:
             path = ASSETS + self.robot.removeprefix("mjcf_assets/")
             _classes[self.robot] = make_robot_class(S, park_pose(path, S))
         self.world, self.r = world, _classes[self.robot].from_world(world)
+        self.pick_grasp = None  # (the last pick's arm and grasp, in this world)
         # the lobby's floor (z 0), for CRAM's collision avoidance: without it, a plan may
         # put the hand where the floor is
         floor = MJCFParser.from_xml_string(FLOOR).create_world()
@@ -414,6 +463,7 @@ class Task:
             bx, by, bz, byaw = self.base
             x, y, z, *rest = [float(v) for v in obj_pose]
             q = [math.cos(rest[0] / 2), 0, 0, math.sin(rest[0] / 2)] if len(rest) == 1 else rest
+            self.lobby_q = _qmul([math.cos(byaw / 2), 0, 0, -math.sin(byaw / 2)], q)  # (the lobby's, in the base's frame)
             turns = SYMMETRY.get(self.obj)
             if turns and not self.attached():
                 q = _canonical(_qmul([math.cos(byaw / 2), 0, 0, -math.sin(byaw / 2)], q), turns)  # (in the base's frame)
@@ -428,6 +478,27 @@ class Task:
                 self.body.parent_connection.origin = HomogeneousTransformationMatrix.from_xyz_quaternion(
                     c * dx + s * dy, -s * dx + c * dy, z - bz, qb[1], qb[2], qb[3], qb[0], reference_frame=w.root)
 
+    def lobby_rotation(self):
+        """The object's rotation as the lobby had it at the last sync, in the base's frame."""
+        return _quat_to_mat(self.lobby_q)
+
+    def follow(self, obj_pose, turn):
+        """The object's pose from the lobby's physics ([x, y, z, qw, qx, qy, qz], its
+        body's), turned by `turn` (in its own frame), written into the world's state
+        as MujocoSim writes a free body's (no change of the world's model)."""
+        w, byaw = self.world, self.base[3]
+        x, y, z, *q = [float(v) for v in obj_pose]
+        M = np.eye(4)
+        M[:3, :3] = _quat_to_mat(_qmul([math.cos(byaw / 2), 0, 0, -math.sin(byaw / 2)], q)) @ turn
+        M[:3, 3] = self.to_base(x, y, z)
+        c = self.body.parent_connection
+        T = np.linalg.inv(c.parent.global_pose.to_np() @ c.parent_T_connection_expression.to_np()) @ M
+        qw, qx, qy, qz = _mat_to_quat(T[:3, :3])
+        st = w.state
+        for dof, v in ((c.x, T[0, 3]), (c.y, T[1, 3]), (c.z, T[2, 3]), (c.qw, qw), (c.qx, qx), (c.qy, qy), (c.qz, qz)):
+            st[dof.id].position = float(v)
+        w.notify_state_change()
+
     def gripper(self, acts):
         """The gripper's actuator: {index (in acts), open, closed (its targets then)}."""
         a = self.S["gripper"]
@@ -439,6 +510,13 @@ class Task:
         bx, by, bz, byaw = self.base
         c, s = math.cos(byaw), math.sin(byaw)
         return c * (x - bx) + s * (y - by), -s * (x - bx) + c * (y - by), z - bz
+
+    def release(self):
+        """The object let go of in CRAM's world (the lobby's robot does not hold it): back
+        under the parent it was built with, the world kept (the cramera viewer goes on
+        with it, no reload)."""
+        if self.attached():
+            self.world.move_branch(self.body, self.free_parent)
 
     def attached(self):
         """Whether CRAM's world has the object held (not where it was put)."""
@@ -472,14 +550,16 @@ class Task:
                 rf = g.grasp_pose.reference_frame
                 g = dataclasses.replace(g, grasp_pose=Pose(position=Point3(*M[:3, 3], reference_frame=rf),
                                                            orientation=g.grasp_pose.orientation, reference_frame=rf))
+            self.pick_grasp = (r.arm, g)  # (a place in lockstep holds the object by it: PlaceAfterPick)
             return PickUpAction(grasp=g, arm=r.arm, **self.S.get("tuning", {}))
         if action == "place":
             bx, by, bz, byaw = self.base
             c, s = math.cos(byaw), math.sin(byaw)
             dx, dy = target[0] - bx, target[1] - by
             p = Point3(c * dx + s * dy, -s * dx + c * dy, target[2] - bz, reference_frame=self.world.root)
-            return PlaceAction(object_designator=self.piece, target_location=Pose(position=p, reference_frame=self.world.root),
-                               **self.S.get("tuning", {}))
+            node = PlaceAfterPick(object_designator=self.piece, target_location=Pose(position=p, reference_frame=self.world.root),
+                                  pick_grasp=self.pick_grasp, **self.S.get("tuning", {}))
+            return node
         raise ValueError(f"no action {action} (park, pick, place)")
 
     def run(self, nodes):
@@ -577,7 +657,35 @@ def _live_serve(world, wanted=None):
             LIVE, LIVE_ERROR = _live_visualization(world), None
         except Exception as e:
             LIVE_ERROR = f"{type(e).__name__}: {e}"
+    if LIVE is not None:
+        try:
+            _keep_selection(LIVE)
+        except Exception:
+            pass  # (a cramera-bridge without these: it reloads as before)
     return {"live": LIVE is not None, "live_error": LIVE_ERROR if LIVE_WANTED else None}
+
+
+def _keep_selection(live):
+    """The robot selected in the cramera viewer kept while plans of other robots run:
+    cramera-bridge's publisher selects each plan's robot as it begins (begin_plan), and
+    the live bundle's signature has the selected robot in it, so a world of several
+    robots taking turns (scene_act) was written anew, and the viewer loaded every mesh
+    again, at every change of robot. A plan's robot is selected only while none is;
+    one chosen in the viewer still is (select_robot)."""
+    pub = getattr(live, "publisher", None)
+    if pub is None or getattr(pub, "_lobby_keeps_selection", False):
+        return
+    begin = pub.begin_plan
+
+    def begin_plan(executor):
+        if pub.selected_robot is not None:
+            pub.select = lambda robot: None  # (for this call only: the class's select again after it)
+        try:
+            begin(executor)
+        finally:
+            pub.__dict__.pop("select", None)
+    pub.begin_plan = begin_plan
+    pub._lobby_keeps_selection = True
 
 
 def _live_extensions(world):
@@ -618,26 +726,25 @@ def act(action, joints, obj_pose, held=None, target=None):
     object's body goes, in the lobby's world), planned from the lobby's state now:
     its joints {name: position}, the object's pose (as start's) and whether the
     lobby sees it `held` (None: as CRAM has it). CRAM's world holding the object
-    while the lobby's robot does not (a grasp that missed, the object dropped): the
-    world is built anew from the lobby's state. Returns Reply {ok, actuators, joints
+    while the lobby's robot does not (a grasp that missed, the object dropped): CRAM
+    lets go of it (Task.release), then it is where the lobby has it. Returns Reply {ok, actuators, joints
     ([joint, scale] each actuator's target is of), dt, ctrl: [[target per actuator]
     every dt s], gripper ({index, open, closed}: its actuator's), held (CRAM's, after it), obj (where
-    CRAM has the object after it, in the lobby's world), rebuilt, secs} or {ok:
-    False, error}."""
+    CRAM has the object after it, in the lobby's world), released (CRAM let go of it
+    first), secs} or {ok: False, error}."""
     t0 = time.time()
     if TASK is None:
         return Reply(ok=False, error="no task: start(...) first")
     try:
-        rebuilt = held is False and TASK.attached()
-        if rebuilt:
+        released = held is False and TASK.attached()
+        if released:
             if obj_pose is None:
                 return Reply(ok=False, error="the object's pose is needed (CRAM holds it, the lobby does not)")
-            TASK.build({**TASK.joints(), **(joints or {})}, obj_pose)
-        else:
-            TASK.sync(joints, obj_pose)
+            TASK.release()
+        TASK.sync(joints, obj_pose)
         acts, ctrl, dt = TASK.run([TASK.node(action, target)])
         return Reply(ok=True, actuators=acts, joints=[TASK.S["ctrl"][a] for a in acts], dt=dt, ctrl=ctrl, gripper=TASK.gripper(acts),
-                     held=TASK.attached(), obj=TASK.obj_in_lobby(), rebuilt=rebuilt, secs=round(time.time() - t0, 2))
+                     held=TASK.attached(), obj=TASK.obj_in_lobby(), released=released, secs=round(time.time() - t0, 2))
     except Exception as e:
         return _failed(e)
 
@@ -653,6 +760,132 @@ def pick_and_place(robot, base, joints, obj, obj_pose, target, grasp_height=0.02
         t.build(joints, obj_pose)
         acts, ctrl, dt = t.run([t.node("park"), t.node("pick"), t.node("place", target), t.node("park")])
         return Reply(ok=True, actuators=acts, dt=dt, ctrl=ctrl, secs=round(time.time() - t0, 2), end=t.obj_in_lobby())
+    except Exception as e:
+        return _failed(e)
+
+
+# ---- One action in lockstep with the lobby's physics (step_start, step_tick) ----
+#
+# As coraplex's PhysicallySimulatedPlanExecutor runs a plan against MuJoCo (its
+# montessori demo's mujoco_demo.py), with the lobby's physics as the MuJoCo: one tick
+# of CRAM's controller, its command (the actuated joints' positions in CRAM's world)
+# the lobby's servos' set points, one control period of the lobby's physics, the next
+# tick (the lobby's page drives it: cram/lockstep.js). What the physics does comes
+# back as the bodies no servo moves (the object, every tick): the robot's joints stay
+# where CRAM commands them, its servos get them there (as MujocoSim has it); nothing
+# is put under the gripper (LetContactCarryTheBodies): contact carries the object, a
+# grasp that misses drops it, CRAM's goals follow the object where it goes.
+
+from coraplex.plans.executors import SimulatedPlanExecutor
+from coraplex.robot_plans.plan_transformations import LetContactCarryTheBodies
+from giskardpy.motion_control import MotionControl
+from giskardpy.qp.qp_controller_config import QPControllerConfig
+from datetime import timedelta
+
+
+@dataclass(kw_only=True)
+class LobbyPhysicsPlanExecutor(SimulatedPlanExecutor):
+    """A plan ticked against the lobby's physics, one tick at a time (step_tick): the
+    controller's rate `hz` (coraplex's physical simulation default: 100), contact
+    carrying the bodies."""
+
+    hz: float = 100.0
+    plan_adaptations: list = dataclasses.field(default_factory=lambda: [LetContactCarryTheBodies()])
+
+    def create_qp_controller_config(self):
+        return QPControllerConfig(target_frequency=self.hz, braking_time=timedelta(seconds=0.1), verbose=False)
+
+
+class Lockstep:
+    """One action of TASK's ticked against the lobby's physics."""
+
+    def __init__(self, task, action, target=None, hz=100.0):
+        self.task, self.action, self.ticks, self.over, self.failure = task, action, 0, False, None
+        world, S = task.world, task.S
+        self.acts = list(S["ctrl"])
+        self.dofs = [world.get_connection_by_name(S["ctrl"][a][0]).raw_dof.id for a in self.acts]
+        self.scale = [S["ctrl"][a][1] for a in self.acts]
+        # the object as the lobby has it, turned the way CRAM has it now (its symmetry
+        # turn chosen by sync: kept for the action, every tick)
+        self.turn = task.lobby_rotation().T @ task.body.global_pose.to_np()[:3, :3]
+        self.ex = LobbyPhysicsPlanExecutor(context=StatechartContext.with_extensions(world, [RobotAccess(task.r)]),
+                                           extensions=_live_extensions(world), hz=hz)
+        sc = Statechart(context=self.ex.context)
+        sc.add_node(Sequence(nodes=[task.node(action, target)]))
+        self.ex.compile(sc)
+        self.dt = 1.0 / hz
+
+    def ctrl(self):
+        """The lobby's actuators' targets: CRAM's command, scaled."""
+        st = self.task.world.state
+        return [round(float(st[d].position) * k, 6) for d, k in zip(self.dofs, self.scale)]
+
+    def tick(self, obj_pose):
+        """The object's pose from the lobby's physics in, one tick of CRAM's controller,
+        its command out. Returns {ctrl, over, failure}."""
+        ex = self.ex
+        if not self.over:
+            self.task.follow(obj_pose, self.turn)
+            try:
+                if timedelta(seconds=ex.time) >= ex.simulation_time_limit:
+                    raise RuntimeError(f"longer than {ex.simulation_time_limit.total_seconds():.0f} s")
+                ex.tick()
+                self.ticks += 1
+                if ex._is_over():
+                    ex._raise_if_plan_failed()  # (MotionDidNotFinish, a candidate shortage…)
+                    self.end(None)
+            except Exception as e:  # (NoProgressError: it stopped getting closer to its goal; a candidate rejected…)
+                self.end(e)
+        return {"ctrl": self.ctrl(), "over": self.over, "failure": self.failure}
+
+    def end(self, failure):
+        self.over = True
+        self.failure = None if failure is None else f"{type(failure).__name__}: {failure}"[:600]
+        try:
+            MotionControl.set_velocity_acceleration_jerk_to_zero(self.task.world)
+            self.ex.finish_run()
+        except Exception:
+            pass
+        try:
+            self.ex.close()
+        except Exception:
+            pass
+
+
+STEP = None  # step_start's, for step_tick
+
+
+def step_start(action, joints, obj_pose, target=None, hz=100.0):
+    """One action ('park', 'pick', 'place' at `target`, as act's) set up to run in
+    lockstep with the lobby's physics (step_tick), from the lobby's state now (its
+    joints, the object's pose, as act's). Returns Reply {ok, actuators, joints, dt
+    (the control period, s), gripper, ctrl (the targets now), secs} or {ok: False,
+    error}."""
+    global STEP
+    t0 = time.time()
+    if TASK is None:
+        return Reply(ok=False, error="no task: start(...) first")
+    try:
+        if STEP is not None and not STEP.over:
+            STEP.end(RuntimeError("superseded"))
+        STEP = None
+        TASK.sync(joints, obj_pose)
+        STEP = Lockstep(TASK, action, target, hz)
+        return Reply(ok=True, actuators=STEP.acts, joints=[TASK.S["ctrl"][a] for a in STEP.acts], dt=STEP.dt,
+                     gripper=TASK.gripper(STEP.acts), ctrl=STEP.ctrl(), secs=round(time.time() - t0, 2))
+    except Exception as e:
+        return _failed(e)
+
+
+def step_tick(obj_pose):
+    """One tick of step_start's action: the object's pose (its body's, [x, y, z, qw,
+    qx, qy, qz] in the lobby's world) after the lobby's physics ran one control period.
+    Returns Reply {ok, ctrl (the actuators' targets for the next period), over,
+    failure (why CRAM's plan failed, once over; None: it succeeded), ticks}."""
+    if STEP is None:
+        return Reply(ok=False, error="no action: step_start(...) first")
+    try:
+        return Reply(ok=True, ticks=STEP.ticks, **STEP.tick(obj_pose))
     except Exception as e:
         return _failed(e)
 
@@ -751,6 +984,12 @@ class Scene:
                 self.body[o].parent_connection.origin = HomogeneousTransformationMatrix.from_xyz_quaternion(
                     x, y, z, q[1], q[2], q[3], q[0], reference_frame=w.root)
 
+    def release(self, o):
+        """Object `o` let go of in CRAM's world: back under the parent it was built with,
+        the world kept (as Task.release)."""
+        if self.holder(o) is not None:
+            self.world.move_branch(self.body[o], self.free_parent[o])
+
     def holder(self, o):
         """The robot CRAM's world has object `o` held by (None: none)."""
         p = self.body[o].parent_connection.parent
@@ -810,6 +1049,70 @@ class Scene:
             side = float(k @ np.cross([0, 0, 1.0], out))
         return R_obj, R, p_tool  # (the object turned so: the TCP holding it turned as asked; the TCP's turn, place)
 
+    def pick_grasp_turned(self, robot, obj, g, tcp):
+        """Grasp `g` (the object's own, from above) turned as a pick's `tcp` says:
+        ["out:<pitch>", "side" or "-side", <tilt>] -- the approach <pitch> degrees down
+        (0: level, 90: from above, as `g`) along the arm's own line (from its base,
+        its pan's axis, out: ROBOTS' aside), the fingers closing to the base's left
+        ("side") or right ("-side") of it. An arm of 5 joints closes square on an
+        object's faces from above only, or with one of them facing it: otherwise its
+        roll turns the closing axis till it is square to the face nearest it seen from
+        above, the jaws tilted out of level so, and the approach steeper till they are
+        tilted no more than <tilt> degrees (10 if not given). The grasp is marked
+        lobby_free_approach: CRAM's goals for it only where the TCP is and how its
+        closing axis lies (_reach_closing_axis), the approach however the arm gets
+        there (near <pitch>; 5 joints: a turn worked out here is seldom one it can get
+        to exactly). Returns the grasp and its pitch (deg)."""
+        name, _, deg = str(tcp[0]).partition(":")
+        sign = {"side": 1.0, "-side": -1.0}.get(tcp[1] if len(tcp) > 1 else "side")
+        if name != "out" or sign is None:
+            raise ValueError(f"a pick's tcp: ['out:<pitch>', 'side' or '-side', <tilt>], not {tcp}")
+        pitch, max_tilt = math.radians(float(deg or 0)), math.radians(float(tcp[2]) if len(tcp) > 2 else 10.0)
+        _, (bx, by, bz, byaw) = self.robots[robot]
+        c, s = math.cos(byaw), math.sin(byaw)
+        S = self.S[robot]
+        px, py = S.get("pan_axis", [0.0, 0.0])
+        bx, by = bx + c * px - s * py, by + s * px + c * py
+        W = self.body[obj].global_pose.to_np()
+        G = g.grasp_pose.to_np()
+        p = W[:3, :3] @ G[:3, 3] + W[:3, 3]  # (the grasp's point, in the world)
+        ext = [2 * e for e in self._half_extents(obj)]
+        up = np.array([0, 0, 1.0])
+        # the object's horizontal axes, from above (it stands upright: SYMMETRY's canonical turn)
+        axes = [v / np.linalg.norm(v) for v in (np.array([*W[:2, i], 0.0]) for i in (0, 1)) if np.linalg.norm(v) > 0.5]
+        p_tcp, k = p.copy(), None
+        for _ in range(6):  # ("out" towards the TCP, held against a fixed jaw beside the grasp's point)
+            r = p_tcp[:2] - [bx, by]
+            side = sign if k is None else float(k @ np.cross(up, out))
+            phi = math.atan2(r[1], r[0]) - math.asin(max(-1.0, min(1.0, S.get("aside", 0.0) * side / (np.linalg.norm(r) or 1))))
+            out = np.array([math.cos(phi), math.sin(phi), 0.0])
+            ss = sign * np.cross(up, out)  # (the way the fingers close, level)
+            ax = max((v * f for v in axes for f in (1, -1)), key=lambda v: v @ ss)  # (the face's normal nearest it)
+            beta = math.atan2(ax @ out, ax @ ss)  # (how far it is turned from ss, towards out: within 45 degrees)
+            th = pitch
+            while True:  # (steeper till the jaws are tilted little enough)
+                alpha = math.atan2(math.sin(beta), math.cos(beta) * math.sin(th))
+                if math.asin(min(1.0, abs(math.sin(alpha)) * math.cos(th))) <= max_tilt + 1e-9 or th >= math.pi / 2:
+                    break
+                th = min(math.pi / 2, th + math.radians(5))
+            a = math.cos(th) * out - math.sin(th) * up
+            u = math.sin(th) * out + math.cos(th) * up
+            k = math.cos(alpha) * ss + math.sin(alpha) * u
+            d = float(np.abs(W[:3, :3].T @ k) @ ext) / 2 + S["fixed_jaw"] if "fixed_jaw" in S else 0.0
+            p_tcp = p - d * k  # (Scene.node's shift)
+        if th >= math.pi / 2 - 1e-9:
+            return g, 90.0  # (from above: the object's own grasp, turned about the vertical as it is)
+        R = W[:3, :3].T @ np.column_stack([a, k, np.cross(a, k)])  # (the grasp's frame, in the object's)
+        w_, x_, y_, z_ = _mat_to_quat(R)
+        rf = g.grasp_pose.reference_frame
+        pose = HomogeneousTransformationMatrix.from_xyz_quaternion(*G[:3, 3], x_, y_, z_, w_, reference_frame=rf).pose
+        g = dataclasses.replace(g, grasp_pose=pose)
+        return g, math.degrees(th)
+
+    def _half_extents(self, obj):
+        bb = self.body[obj].collision.as_bounding_box_collection_in_frame(self.body[obj]).bounding_box()
+        return [(i.upper - i.lower) / 2 for i in (bb.x_interval, bb.y_interval, bb.z_interval)]
+
     def node(self, robot, action, obj=None, target=None, grasp_height=None, tuning=None, params=None, tcp=None):
         r, S = self.r[robot], self.S[robot]
 
@@ -826,12 +1129,17 @@ class Scene:
             if grasp_height is not None:
                 piece.grasp_height = grasp_height
             [g] = piece.grasp_candidates()
+            self.pick_pitch = None
+            if tcp:  # (turned: pick_grasp_turned's)
+                g, self.pick_pitch = self.pick_grasp_turned(robot, obj, g, tcp)
             if "fixed_jaw" in S:  # (as Task.node)
                 d = g.width_along_closing_axis / 2 + S["fixed_jaw"]
                 M = g.grasp_pose.to_np() @ np.array([[1, 0, 0, 0], [0, 1, 0, -d], [0, 0, 1, 0], [0, 0, 0, 1.0]])
                 rf = g.grasp_pose.reference_frame
                 g = dataclasses.replace(g, grasp_pose=Pose(position=Point3(*M[:3, 3], reference_frame=rf),
                                                            orientation=g.grasp_pose.orientation, reference_frame=rf))
+            if self.pick_pitch is not None and self.pick_pitch < 90:
+                g.lobby_free_approach = True  # (_reach_closing_axis)
             return PickUpAction(**{**kwargs(PickUpAction), "grasp": g, "arm": r.arm})
         if action == "place":
             # (turned as the robot's base is: in Task's world, the base's frame, no turn; tcp: so the TCP is so)
@@ -929,7 +1237,7 @@ def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, gr
     from the lobby's state: every robot's joints {name: {joint: position}}, the
     objects' poses {name: pose}, and whether the lobby sees `obj` `held` by `robot`
     (None: as CRAM has it). CRAM's world holding it while the lobby's robot does not:
-    built anew from the lobby's state. tuning: PickUpAction's and PlaceAction's
+    let go of (Scene.release), then where the lobby has it. tuning: PickUpAction's and PlaceAction's
     parameters over ROBOTS' (e.g. {"retreat_distance": 0.2}: lifted 20 cm, clear of
     the other robot; each action takes those it has), params: this action's own
     (PickUpAction's, PlaceAction's, ParkArmsAction's fields, e.g. {"lift_linear_velocity":
@@ -937,21 +1245,34 @@ def scene_act(robot, action, joints, poses, obj=None, held=None, target=None, gr
     holding the object is turned there (Scene.tcp_goal_turn: e.g. ["out", "side"]: level,
     pointing away from the base, the jaws closing across; "any": however the arm gets
     there, only the TCP's position a goal (PlaceAnyTurn); none: as it held it, the
-    object turned as the base is). Returns act()'s Reply (obj: where CRAM has
-    `obj` after it)."""
+    object turned as the base is); a pick's, how its grasp is turned
+    (Scene.pick_grasp_turned: e.g. ["out:45", "side"], from the base 45 degrees
+    down; none: the object's own, from above; a list of them, e.g. [["out:30", "side"],
+    None]: each tried in turn, the first CRAM plans). Returns act()'s Reply (obj: where CRAM has
+    `obj` after it; pitch: a turned pick's, in degrees down)."""
     t0 = time.time()
     if SCENE is None:
         return Reply(ok=False, error="no scene: scene_start(...) first")
     try:
-        rebuilt = bool(obj) and held is False and SCENE.holder(obj) == robot
-        if rebuilt:
-            SCENE.build(joints, poses)
-        SCENE.sync(joints, poses, robot)
-        acts, ctrl, dt = SCENE.run(robot, [*_listed(SCENE.node(robot, action, obj, target, grasp_height, tuning, params, tcp))])
+        released = bool(obj) and held is False and SCENE.holder(obj) == robot
+        if released:
+            SCENE.release(obj)
+        # a pick's tcp: one, or several to try in turn ([[...], [...], None]: the first CRAM plans)
+        tries = tcp if action == "pick" and isinstance(tcp, list) and tcp and all(t is None or isinstance(t, list) for t in tcp) else [tcp]
+        for n, t in enumerate(tries):
+            SCENE.sync(joints, poses, robot)  # (anew: a failed plan leaves CRAM's robot where it stopped)
+            SCENE.pick_pitch = None
+            try:
+                acts, ctrl, dt = SCENE.run(robot, [*_listed(SCENE.node(robot, action, obj, target, grasp_height, tuning, params, t))])
+                break
+            except Exception:
+                if n == len(tries) - 1:
+                    raise
         S = SCENE.S[robot]
         return Reply(ok=True, actuators=acts, joints=[S["ctrl"][a] for a in acts], dt=dt, ctrl=ctrl,
                      gripper=SCENE.gripper(robot, acts), held=bool(obj) and SCENE.holder(obj) == robot,
-                     obj=obj and SCENE.obj_in_lobby(obj), rebuilt=rebuilt, secs=round(time.time() - t0, 2))
+                     obj=obj and SCENE.obj_in_lobby(obj), released=released, secs=round(time.time() - t0, 2),
+                     pitch=SCENE.pick_pitch and round(SCENE.pick_pitch))
     except Exception as e:
         return _failed(e)
 
