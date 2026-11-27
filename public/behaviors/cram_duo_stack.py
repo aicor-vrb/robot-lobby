@@ -1,9 +1,12 @@
 # CRAM plans, the lobby moves, closed loop, two robots in one CRAM world, and a
 # person with a third: the Panda and the SO-ARM101, at either end of one table,
 # and TIAGo at its side (not controlled here: teleoperated, e.g. in VR), stack
-# cubes into a tower between them, taking turns: the SO-ARM101 puts down the
-# first, then the tree waits for a cube on it (TIAGo's: any cube at rest on top
-# of the first), then the Panda puts the third on top. Each of the arms' actions
+# cubes into a tower between them, taking turns: the Panda puts down the first,
+# then the tree waits for a cube on it (TIAGo's: any cube at rest on top of the
+# first), then the SO-ARM101 puts the third on top (the cube left nearest it:
+# planned at once, whether it can reach it or not), then the Panda puts the fourth
+# (TIAGo takes whichever cubes it likes: each arm one of those left, the Panda its
+# own if TIAGo left it, else the nearest). Each of the arms' actions
 # as cram_duo_pick.py has it (planned by CRAM from the lobby's state, played
 # back here, watched, its outcome checked, tried again), one robot's at a time.
 #
@@ -38,21 +41,19 @@ TOWER = (SO101_AT[0] - 0.35, 0.0)  # where the tower stands: 35 cm before the SO
 TIAGO_AT = (TOWER[0], 1, -math.pi / 2)  # on the floor at the table's +y side, facing it, some 33 cm back from its edge (x, y, yaw; its base some 27 cm round)
 # the cubes, in the tower's order (bottom first): who puts it on the tower ("tiago": the person teleoperating it), where
 # it lies at first, and its yaw
-# (rad): the SO-ARM101's turned with a face towards it (from its pan's axis, 3.9 cm before its base), so its jaws close
-# on it level (on a cube turned otherwise, tilted: it turns in them, some 10 degrees, and is put down so)
+# (rad). The SO-ARM101's jaws close on a cube level only with a face of it towards the arm (towards its pan's axis,
+# 3.9 cm before its base): on one turned otherwise, tilted (it turns in them, some 10 degrees, and is put down so)
 
 
-def facing_so101(x, y):
-    return math.atan2(y - SO101_AT[1], x - (SO101_AT[0] - 0.0388))
-
-
-SO101_CUBES = [(SO101_AT[0] - 0.3, -0.1), (SO101_AT[0] - 0.15, 0.25)]
-CUBES = [("so101", SO101_CUBES[0], facing_so101(*SO101_CUBES[0])),
-         ("tiago", (TOWER[0] - 0.12, -0.3), 0.0),  # (before TIAGo, near the table's edge)
-         ("panda", (0.0, 0.25), 0.0),
-         ("so101", SO101_CUBES[1], facing_so101(*SO101_CUBES[1])),
-         ("panda", (-0.12, 0.25), 0.0)]
-STACK = 3                    # how many of them go on the tower (the rest lie on the table)
+# all of them out of the SO-ARM101's reach (over 40 cm from its pan's axis: it picks out to some 33 cm), within the
+# Panda's; TIAGo's at the table's +y edge, before TIAGo (TIAGo takes whichever it likes: each arm one of those left,
+# Choose); the SO-ARM101 the one left nearest it (TIAGo may bring it one: CRAM's plan fails out of its reach)
+CUBES = [("panda", (-0.12, -0.2), 0.0),
+         ("tiago", (TOWER[0] - 0.05, 0.32), 0.0),
+         ("so101", (TOWER[0] - 0.17, 0.32), 0.0),
+         ("panda", (TOWER[0] - 0.15, 0.2), 0.0),
+         (None, (TOWER[0] - 0.29, 0.32), 0.0)]  # (left on the table)
+STACK = 4                    # how many of them go on the tower, in CUBES' order of turns (the rest lie on the table)
 THINGS = [(TABLE, 0.0, 0.0, 0.0), (TABLE, *TABLE2_AT, 0.0), (PANDA, *PANDA_AT, 0.0, TOP), (ARM, *SO101_AT, math.pi, TOP), (TIAGO, *TIAGO_AT, 0.0),
           *[(CUBE, x, y, yaw, TOP) for _, (x, y), yaw in CUBES]]
 DROP = 0.008                 # m: a place puts the cube's bottom this far over the top of the one below (it is let go there)
@@ -85,7 +86,7 @@ LAG = 0.05                   # rad: the playback waits whenever the arm is this 
 GRIP = 0.3                   # s (simulated): after the gripper moved, the playback waits at least this long
 NET = 0.03                   # s (wall): about how late a server's state arrives here, and a command there (networked)
 SETTLE = 10                  # steps after the last for the arm to get there
-TRIES = 3                    # picks, and picks-and-places, at most
+TRIES = 100                  # picks, and picks-and-places, at most
 NOSLIP = 10                  # the noslip post-pass's iterations (a held cube slips less)
 TIMESTEP = 0.002             # s: the physics' step (a new one rebuilds the world)
 CONE = "pyramidal"           # the friction cone
@@ -95,7 +96,7 @@ AVOID = 0.03                 # m: CRAM's collision avoidance, the distance the a
 LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
 SYNC = 60                    # a server's world: its states a second (World panel's Sync rate)
 plan = {}                    # the lobby's names: "panda", "so101", "tiago", "table", "table2", "cubes" (CRAM's names "c1".. for them);
-                             # "tower": the cubes on the tower, bottom first (CRAM's names)
+                             # "tower": the cubes on the tower, bottom first (CRAM's names); "chosen": each level's cube (Choose)
 NAMES = [f"c{i + 1}" for i in range(len(CUBES))]  # the cubes in CRAM's world, bottom first
 
 
@@ -182,13 +183,14 @@ class Act(py_trees.behaviour.Behaviour):
     as the action starts); a place is checked as one on the tower (its cube at
     rest that near the target, the cubes below still under it)."""
 
-    def __init__(self, who, action, obj=None, target=None):
-        super().__init__(f"{who} {action}{' ' + obj if obj else ''}")
-        self.who, self.action, self.obj, self.target_of = who, action, obj, target
+    def __init__(self, who, action, obj=None, target=None, label=None):
+        super().__init__(f"{who} {action}{' ' + (label or obj) if obj else ''}")
+        self.who, self.action, self.obj_of, self.target_of = who, action, obj, target
         A = ARMS[who]
         self.tcp = A["pick_tcp"] if action == "pick" else A["place_tcp"] if action == "place" else None
 
     def initialise(self):
+        self.obj = self.obj_of() if callable(self.obj_of) else self.obj_of  # (a function: the cube Choose chose)
         self.job = self.traj = self.t_out = None
         self.target = self.target_of() if callable(self.target_of) else self.target_of
         self.last, self.t_rest = cubes(), lobby.time()
@@ -362,18 +364,44 @@ class WaitForCube(py_trees.behaviour.Behaviour):
         return Status.RUNNING
 
 
+class Choose(py_trees.behaviour.Behaviour):
+    """Chooses the cube for the tower's i-th place (plan["chosen"][i]): with `own`,
+    its own (CUBES' i-th) if it is still on the table, not in the tower (TIAGo,
+    teleoperated, takes whichever cubes it likes); else the one left nearest arm
+    `who`'s base. None left: FAILURE."""
+
+    def __init__(self, who, i, own=True):
+        super().__init__(f"{who}: choose a cube left")
+        self.who, self.i, self.own = who, i, own
+
+    def update(self):
+        c = cubes()
+        left = [o for o in NAMES if o not in plan["tower"] and abs(c[o][2] - (TOP + SIZE / 2)) < LEVEL]  # (on the table)
+        if not left:
+            self.feedback_message = "no cube left on the table"
+            return Status.FAILURE
+        base = lobby.pose(plan[self.who])
+        o = NAMES[self.i] if self.own and NAMES[self.i] in left else min(left, key=lambda o: math.dist(c[o][:2], (base["x"], base["y"])))
+        plan.setdefault("chosen", {})[self.i] = o
+        self.feedback_message = o
+        print(f"{self.who}: {o} for the tower's level {self.i + 1}")
+        return Status.SUCCESS
+
+
 def stack(i):
-    """The i-th cube put on the tower by its arm: picked up (again if it fails, parked
-    first), put on top of the tower (all of it again if that fails), the arm parked;
-    TIAGo's: waited for (WaitForCube)."""
-    who, o = CUBES[i][0], NAMES[i]
+    """The i-th cube put on the tower by its arm: chosen (Choose: what TIAGo left),
+    picked up (again if it fails, parked first), put on top of the tower (all of it
+    again if that fails), the arm parked; TIAGo's: waited for (WaitForCube)."""
+    who = CUBES[i][0]
     if who == "tiago":
         return WaitForCube(f"TIAGo puts a cube on the tower (teleoperated)")
-    pick = py_trees.composites.Sequence(f"{who}: park, pick {o}", memory=True, children=[Act(who, "park"), Act(who, "pick", o)])
-    return py_trees.composites.Sequence(f"{who} stacks {o}", memory=True, children=[
-        py_trees.decorators.Retry(f"{who}: pick and place {o}", py_trees.composites.Sequence(f"{who}: {o} onto the tower", memory=True, children=[
-            py_trees.decorators.Retry(f"{who}: pick {o}, again if it fails", pick, TRIES),
-            Act(who, "place", o, on_top),
+    o, what = (lambda: plan["chosen"][i]), f"level {i + 1}'s cube"
+    pick = py_trees.composites.Sequence(f"{who}: park, pick", memory=True, children=[Act(who, "park"), Act(who, "pick", o, label=what)])
+    return py_trees.composites.Sequence(f"{who} stacks level {i + 1}", memory=True, children=[
+        Choose(who, i, own=who != "so101"),
+        py_trees.decorators.Retry(f"{who}: pick and place", py_trees.composites.Sequence(f"{who}: onto the tower", memory=True, children=[
+            py_trees.decorators.Retry(f"{who}: pick, again if it fails", pick, TRIES),
+            Act(who, "place", o, on_top, label=what),
         ]), TRIES),
         Act(who, "park"),
     ])

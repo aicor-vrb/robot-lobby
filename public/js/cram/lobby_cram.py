@@ -1797,7 +1797,7 @@ def _garmi_context(world, robot):
         RobotAccess(robot=robot), StatementGrounding(), PlanRewriting(transformations=[OpenDrawerBeforeMoveAndPickUp()])])
 
 
-def _garmi_run(world, robot, make_nodes, objects, collision_avoidance=True, stride=2, drive_base=True):
+def _garmi_run(world, robot, make_nodes, objects, collision_avoidance=True, stride=1, drive_base=True):
     """Runs the nodes `make_nodes(context)` gives in CRAM's kinematic simulation of
     `world`: the lobby's GARMI's actuators' targets, its base's pose and the `objects`'
     poses after every control step. drive_base: the base driven (giskard's holonomic
@@ -1855,7 +1855,7 @@ def _garmi_run(world, robot, make_nodes, objects, collision_avoidance=True, stri
     return out
 
 
-def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), collision_avoidance=True, stride=2, drive_base=True):
+def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), collision_avoidance=True, stride=1, drive_base=True):
     """The GARMI demo, open loop: `base` [x, y, yaw] (the lobby's GARMI, its base_link),
     its `joints` {name: position}, `objects` {name: [model, pose, parent, level]} ("bowl",
     "spoon"; pose [x, y, z, qw, qx, qy, qz]: its free body's, in the lobby; parent: the
@@ -1950,7 +1950,7 @@ def _garmi_reset(world, names, poses, env_joints):
     return out
 
 
-def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=2, drive_base=True,
+def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=1, drive_base=True,
               reset=None, env_joints=None):
     """One step of the GARMI demo, planned from the lobby's state now (GARMI's `base` [x,
     y, yaw] and `joints`, the objects' `poses` {name: pose}: those lying free; what CRAM
