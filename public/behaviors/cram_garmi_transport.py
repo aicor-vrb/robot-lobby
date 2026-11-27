@@ -1,7 +1,8 @@
 # CRAM's GARMI demo in the lobby, open loop: GARMI carries a bowl off the kitchen
 # counter and a spoon out of a drawer to the dining table (coraplex's
 # coraplex_garmi_demo, the workshop's demo/garmi_cram), with the lobby's assets: its
-# apartment, its GARMI, a bowl and a spoon of its library (robocasa's bowl_1, 5 cm
+# apartment, its GARMI, and coraplex's own bowl and spoon (CORAPLEX_OBJECTS; else
+# a bowl and a spoon of its library: robocasa's bowl_1, 5 cm
 # high: low for GARMI's long fingertips over the counter, CRAM may find no grasp of it;
 # cup_3, 10.5 cm high, as CRAM's Bowl is one it grasps).
 #
@@ -38,17 +39,26 @@ import lobby
 
 APARTMENT = "mjcf_assets/environments/aicor/garmi_apartment_usd/garmi_apartment_usd.xml"
 GARMI = "mjcf_assets/robots/aicor/garmi_planar/garmi_planar.xml"  # (its base on planar joints: no wheel slip)
-BOWL = "mjcf_assets/objects/robocasa/bowl_1/bowl_1.xml"     # (12 cm across, 5.3 cm high)
-SPOON = "mjcf_assets/objects/robocasa/spoon_1/spoon_1.xml"  # (17 cm long)
+CORAPLEX_OBJECTS = True      # the bowl and the spoon coraplex's own demo carries (its meshes: CRAM's and the lobby's the same
+                             # shape; mjcf_assets/scripts/import_coraplex_objects.py), else robocasa's of the library
+if CORAPLEX_OBJECTS:
+    BOWL = "mjcf_assets/objects/aicor/coraplex_bowl/coraplex_bowl.xml"     # (14 cm across, 6.7 cm high, its frame 3.2 cm over its bottom)
+    SPOON = "mjcf_assets/objects/aicor/coraplex_spoon/coraplex_spoon.xml"  # (21.7 cm long, its frame 0.6 cm over its bottom)
+    SPOON_YAW = math.pi / 2  # (long along its x: turned to lie along y, as robocasa's does)
+else:
+    BOWL = "mjcf_assets/objects/robocasa/bowl_1/bowl_1.xml"     # (12 cm across, 5.3 cm high)
+    SPOON = "mjcf_assets/objects/robocasa/spoon_1/spoon_1.xml"  # (17 cm long)
+    SPOON_YAW = 0.0          # (long along its y)
 COUNTER = 0.945              # the kitchen counter's top (m), over the drawers at x -0.31..0.13, y 7.1..7.66
 DRAWER = "cabinet_0000_drawer_1"  # the top drawer there, its bottom at z 0.725: the spoon lengthwise at its front
                              # (where it comes out from under the counter, opened, for the hand to lift it)
 GARMI_AT = (0.5, 5.8, math.pi / 2)  # in the room, facing the kitchen
 # (model, x, y, yaw, z): z, where the model's origin is (an object's: its bottom, about)
 THINGS = [(APARTMENT, 0.0, 0.0, 0.0, 0.0), (GARMI, *GARMI_AT, 0.0),
-          (BOWL, 0.0, 7.25, 0.0, COUNTER + 0.002), (SPOON, -0.09, 7.28, 0.0, 0.727)]
+          (BOWL, 0.0, 7.25, 0.0, COUNTER + 0.002), (SPOON, -0.09, 7.28, SPOON_YAW, 0.727)]
 TABLE = 0.76                 # the dining table's top (x 1.43..2.28, y 4.1..5.45)
-TARGETS = {"bowl": [1.6, 5.2, TABLE + 0.03], "spoon": [1.6, 5.45, TABLE + 0.02]}  # (their free bodies', m)
+TARGETS = ({"bowl": [1.6, 5.2, TABLE + 0.035], "spoon": [1.6, 5.45, TABLE + 0.01]} if CORAPLEX_OBJECTS else
+           {"bowl": [1.6, 5.2, TABLE + 0.03], "spoon": [1.6, 5.45, TABLE + 0.02]})  # (their free bodies', m)
 SPEED = 1.0                  # CRAM's time per simulated s here
 FOLLOW = False               # the bowl and the spoon moved along with CRAM's (else: physics alone)
 TICK = 0.1                   # s (simulated): how often the Behavior panel ticks the tree
@@ -56,16 +66,20 @@ PHYSICS = {"noslip_iterations": 10, "timestep": 0.002}  # the Physics panel's (n
 BASE_LEAD = 0.5              # s: the base's goal marker on CRAM's path this far ahead of the execution
 BASE_LAG = (0.08, 0.1)       # m, rad: the execution waits while the base is farther than this from CRAM's pose
 BASE_WAIT = 3.0              # s (simulated): but not longer than this at a time
-TRIES = 3                    # a pick (parked first), and a pick-and-place, at most this many times
+TRIES = 10                    # a pick (parked first), and a pick-and-place, at most this many times
 HELD = 0.25                  # m: an object this close to a hand's body (the wrist's flange, 10 cm behind its TCP) is in it,
 LIFTED = 0.03                # m: and this much over where it lay
 NEAR = 0.10                  # m: a placed object this close to its target is on it
+CHECK = True                 # a pick's and a place's outcome checked in the lobby (Check: a failed one tried again);
+                             # off: each step done once CRAM's plan has played (only CRAM's own failures tried again)
+CHECK_WAIT = 10.0             # s (simulated): the tree waits this long after each check (its log, and the step's rows, seen)
 HANDS = ("left_fr3_hand", "right_fr3_hand")
 LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
 VIEW = {"distance": 3.5, "azim": -2.3, "elev": 0.55, "up": 0.9}  # the window's camera turned to GARMI at the start:
                              # 3.5 m off, from behind on its left as it faces the kitchen, 0.9 m over its base (lobby.view)
 plan = {}                    # the lobby's names: "apartment", "garmi", "bowl", "spoon"
-state = {"failed": False}    # a step failed: the next plan puts CRAM's world back to the lobby's first
+state = {"failed": False}    # a step failed: the next plan puts CRAM's world back to the lobby's first;
+                             # "held": the objects CRAM's GARMI holds after the last plan, "lay": where each lay at first
 
 
 def obj_pose(name):
@@ -148,6 +162,8 @@ class Plan(py_trees.behaviour.Behaviour):
 
     def initialise(self):
         self.lay = {n: obj_pose(n) for n in ("bowl", "spoon")} if plan.get("bowl") else {}  # (where they lie: Check's)
+        for n, pose in self.lay.items():
+            state.setdefault("lay", {}).setdefault(n, pose)
         self.job, self.result, self.failed, self.t0 = lobby.cram_run(self.cell()), None, None, _clock.monotonic()
 
     def update(self):
@@ -166,6 +182,8 @@ class Plan(py_trees.behaviour.Behaviour):
             self.failed = v.get("error")
             print(f"{self.name}: CRAM's plan failed part way ({len(v['ctrl'])} steps; executed): {self.failed}")
         self.result = {"value": v}
+        if self.steps:
+            state["held"] = v.get("held") or []
         if not self.steps:  # (CRAM's world: where it is followed live)
             lobby._live_note(v, self.name)
         self.feedback_message = f"took {secs:.1f} s" + (f": {len(v['ctrl'])} steps" if self.steps else "") \
@@ -233,13 +251,24 @@ class Execute(py_trees.behaviour.Behaviour):
 class Check(py_trees.behaviour.Behaviour):
     """A pick's or a place's outcome in the lobby: after a pick, `obj` in a hand (HELD
     of it, LIFTED over where it lay when the pick was planned: `plan_`'s); after a place,
-    on its target (NEAR). FAILURE else (the next plan resets CRAM's world: state)."""
+    on its target (NEAR). FAILURE else (the next plan resets CRAM's world: state). Its
+    outcome held CHECK_WAIT s (simulated) before it is given, either way (its log seen)."""
 
     def __init__(self, name, action, obj, plan_):
         super().__init__(name)
         self.action, self.obj, self.plan_ = action, obj, plan_
 
+    def initialise(self):
+        self.outcome = self.t = None
+
     def update(self):
+        if self.outcome is None:
+            self.outcome, self.t = self.check(), lobby.time()
+        if lobby.time() - self.t < CHECK_WAIT:
+            return Status.RUNNING
+        return self.outcome
+
+    def check(self):
         o = obj_pose(self.obj)
         if self.action == "pick":
             off, up = hand_off(self.obj), o[2] - self.plan_.lay[self.obj][2]
@@ -255,12 +284,31 @@ class Check(py_trees.behaviour.Behaviour):
         return Status.SUCCESS
 
 
+class Held(py_trees.behaviour.Behaviour):
+    """Whether `obj` is picked up already, in CRAM's world and in the lobby's: CRAM's
+    GARMI holds it after the last plan, and here it is in a hand (HELD of it, LIFTED over
+    where it lay at first). SUCCESS so (a pick whose plan failed part way after the
+    grasp, e.g. as it lifted it: not picked again, from the hand), else FAILURE."""
+
+    def __init__(self, obj):
+        super().__init__(f"{obj} held already?")
+        self.obj = obj
+
+    def update(self):
+        o, lay = self.obj, state.get("lay", {}).get(self.obj)
+        held = o in state.get("held", []) and hand_off(o) <= HELD and (lay is None or obj_pose(o)[2] - lay[2] >= LIFTED)
+        self.feedback_message = "yes" if held else "no"
+        if held:
+            print(f"{o}: held already (by CRAM's GARMI and here, {hand_off(o) * 100:.0f} cm from the hand): not picked again")
+        return Status.SUCCESS if held else Status.FAILURE
+
+
 def step(action, obj=None):
     """A step: CRAM plans it from the lobby's state now, then it is executed (a pick's
-    or a place's outcome then checked)."""
+    or a place's outcome then checked: CHECK)."""
     name = f"{action} {obj}" if obj else action
     p = Plan(f"{name}: plan", lambda: act_cell(action, obj))
-    check = [Check(f"{name}: check", action, obj, p)] if action in ("pick", "place") else []
+    check = [Check(f"{name}: check", action, obj, p)] if CHECK and action in ("pick", "place") else []
     return py_trees.composites.Sequence(name, memory=True, children=[p, Execute(f"{name}: execute", p), *check])
 
 
@@ -268,7 +316,8 @@ def transport(obj):
     """TransportAction's steps for `obj`, tried again where they fail: the pick (parked
     first) TRIES times, the whole from the pick (a place failing: the object dropped,
     or not on its target) TRIES times."""
-    pick = py_trees.composites.Sequence(f"park, pick {obj}", memory=True, children=[step("park"), step("pick", obj)])
+    pick = py_trees.composites.Selector(f"{obj} picked up", memory=True, children=[
+        Held(obj), py_trees.composites.Sequence(f"park, pick {obj}", memory=True, children=[step("park"), step("pick", obj)])])
     return py_trees.decorators.Retry(f"{obj}, again if it fails", py_trees.composites.Sequence(f"carry {obj}", memory=True, children=[
         py_trees.decorators.Retry(f"pick {obj}, again if it fails", pick, TRIES),
         step("park"),
