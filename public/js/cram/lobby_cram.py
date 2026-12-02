@@ -1643,11 +1643,16 @@ def _lobby_garmi_xml(path, tmp):
             if site.get("name") == f"{side}_fr3_hand_tcp":
                 site.tag = "body"
                 site.attrib.pop("size", None)
+                if GARMI_TCP is not None:
+                    site.set("pos", f"0 0 {GARMI_TCP}")
     out = os.path.join(tmp, "lobby_garmi.xml")
     tree.write(out)
     return out
 
 
+GARMI_TCP = 0.15  # m: CRAM's GARMI's TCP this far out from its hand (the asset's site: 0.1295, the middle of its 7 cm
+                  # long fingertips, 9.45-16.45 cm out: a handle grasped there, the hand went 3.5 cm past it; here 1.45 cm
+                  # in from the tips' ends: the fingers closing on it nearer their tips); None: the asset's
 GARMI_SELF_BUFFER = 0.03  # m: GARMI's links keep this far from each other (CRAM's Garmi's AvoidSelfCollisions)
 GARMI_SELF_SAMPLES = 200  # random poses _self_collision_allowed tries
 GARMI_SELF_ALWAYS = 0.95  # a pair this near in this share of them: neighbours the joints cannot part

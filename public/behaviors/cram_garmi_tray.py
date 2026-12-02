@@ -43,7 +43,8 @@ import lobby
 KITCHEN_MODEL = "mjcf_assets/objects/private_meshes/l_kitchen_appliances/l_kitchen_appliances.xml"  # (2.6 m along x, its front its -y
 # side; its return, 1.72 m, at its -x end, out towards -y)
 TABLE = "mjcf_assets/environments/custom/white_table/white_table.xml"  # (80 x 80 cm)
-TRAY = "mjcf_assets/objects/custom/wooden_tray/wooden_tray.xml"  # (44 x 32 cm, the hand holes in its ends: its x axis)
+TRAY = "mjcf_assets/objects/custom/wooden_tray/wooden_tray.xml"  # (32 x 44 cm, the hand holes in its ends: its y axis;
+                             # its long sides at -x, +x: CRAM's robots come at an object from its -x side)
 BOWL = "mjcf_assets/objects/aicor/coraplex_bowl/coraplex_bowl.xml"  # (14 cm across, 6.7 cm high, its origin its bottom)
 GARMI = "mjcf_assets/robots/aicor/garmi_planar/garmi_planar.xml"  # (its base on planar joints: no wheel slip; two FR3 arms)
 G1 = "unitree_g1_with_hands"  # (menagerie's, Dex3 hands)
@@ -63,10 +64,11 @@ BOWL_IN_DRAWER = (DRAWER_X, 0.45)
 GARMI_AT = (1.1, -1.05, math.pi / 2)  # x, y, yaw: before the drawer stack, facing it (the drawer out to y -0.08; its
                                        # base 0.8 x 0.6 m, its front some 40 cm before its origin; its hands, as spawned, 85 cm: 12 cm short of the drawer out)
 TABLE_AT = (0, -5, 0.0)          # the white table, some 4 m from GARMI
-TRAY_AT = (TABLE_AT[0], TABLE_AT[1] + 0.24, 0.0)  # on the table, its handles along x (the G1's left and right)
+TRAY_AT = (TABLE_AT[0], TABLE_AT[1] + 0.24, math.pi / 2)  # on the table, turned: its handles along x (the G1's left and
+                                                          # right), its -x side (where GARMI comes from) at -y
 G1_AT = (TABLE_AT[0], TABLE_AT[1] + 0.85, -math.pi / 2)  # before the table's +y edge, facing it (-y)
 NOSLIP = 10                  # the noslip post-pass's iterations (a held thing slips less)
-TIMESTEP = 0.002             # s: the physics' step
+TIMESTEP = 0.005             # s: the physics' step
 CONE = "pyramidal"           # the friction cone
 SYNC = 60                    # a server's world: its states a second
 LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
@@ -88,6 +90,8 @@ LIFTED = 0.05                # m: and this much over where it lay at first (chec
                              # CRAM's pick lifts it only some 3 cm, the bowl hanging tilted from its rim, its middle less)
 LIVE_SYNC = 0.2              # s (wall): CRAM's world taken to the lobby's state this often at most (LiveSync; None: only as
                              # each step is planned), a cell after the last one's reply, none while CRAM plans
+WAIT_FOR_G1 = True          # False: no waiting for the G1 to bring the tray: GARMI drives to it where it lies (on the
+                             # white table, some 4 m off) and puts the bowl on it there (to try the place alone)
 TRAY_NEAR = 1.5              # m: the tray this near GARMI's base (across the floor) for the place
 TRAY_STILL = 1.0             # s (simulated): and still this long (moving less than TRAY_REST a tick)
 TRAY_REST = 0.003            # m
@@ -95,7 +99,7 @@ TRAY_FLOOR = 0.012           # m: the tray's floor over its body's origin (its b
 BOWL_ORIGIN = 0.0325         # m: the bowl's free body over its bottom
 PLACE_ABOVE = 0.2            # m: the place's pre-place, GARMI's TCP this far over where it lets the bowl go (clear of the
                              # tray's 11 cm end boards and the G1's hands), coming straight down from there (coraplex's: 0.1)
-ON_TRAY = (0.15, 0.09, 0.03)  # m: the bowl on the tray, its middle this near the tray's (along its x, its y) and its bottom
+ON_TRAY = (0.09, 0.15, 0.03)  # m: the bowl on the tray, its middle this near the tray's (along its x, its y) and its bottom
                              # this near the tray's floor
 OBJ_TOL = 0.015              # m: an object no hand holds left where CRAM has it if the lobby's is this near (the bowl just
                              # put down: a few mm off, CRAM's fingers, still at it, in it; its next plan fails at once)
@@ -550,7 +554,7 @@ def onto_tray(obj):
             py_trees.composites.Selector(f"{obj} put down", memory=True, children=[
                 py_trees.decorators.Inverter(f"{obj} not held?", Held(obj)),  # (put down already: parked, checked again)
                 py_trees.composites.Sequence(f"wait for the tray, place {obj}", memory=True, children=[
-                    WaitForTray("wait for the tray (the G1's)"), step("place", obj, on_tray, place_above=PLACE_ABOVE, place_yaw="as_held")])]),
+                    *([WaitForTray("wait for the tray (the G1's)")] if WAIT_FOR_G1 else []), step("place", obj, on_tray, place_above=PLACE_ABOVE, place_yaw="as_held")])]),
             step("park"), OnTray(f"place {obj}: check")]), TRIES)
 
 
