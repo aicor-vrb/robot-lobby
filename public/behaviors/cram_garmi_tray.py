@@ -84,6 +84,7 @@ GRIP = 0.5                   # s (simulated): after a gripper moved, the executi
 FINGERS_STILL = 0.0003       # fingers move less than this (m) in a tick (CRAM's close at once: the lobby's take some 0.5 s)
 TRIES = 5                    # an opening, and a pick (parked first), at most this many times
 TRAVEL = 0.345               # m: the drawer's travel
+CLOSED = 0.03                # m: the drawer out no more than this: shut (CRAM's CloseAction pushes it to 1 cm out)
 OPENED = 0.7                 # the drawer out this share of its travel: open (lobby_cram.OPEN_ENOUGH: CRAM's too)
 HELD = 0.25                  # m: an object this close to a hand's body (the wrist's flange, 10 cm behind its TCP) is in it,
 LIFTED = 0.05                # m: and this much over where it lay at first (checked once the arms are parked after the pick:
@@ -424,12 +425,13 @@ class Check(py_trees.behaviour.Behaviour):
 
 
 class Opened(py_trees.behaviour.Behaviour):
-    """Whether the drawer is out OPENED of its travel here: SUCCESS so, else FAILURE.
-    Its outcome held CHECK_WAIT s (simulated) when it is a check (its log seen)."""
+    """Whether the drawer is out OPENED of its travel here (shut: out no more than CLOSED):
+    SUCCESS so, else FAILURE. Its outcome held CHECK_WAIT s (simulated) when it is a check
+    (its log seen)."""
 
-    def __init__(self, name, wait=0.0):
+    def __init__(self, name, wait=0.0, shut=False):
         super().__init__(name)
-        self.wait = wait
+        self.wait, self.shut = wait, shut
 
     def initialise(self):
         self.outcome = self.t = None
@@ -437,7 +439,8 @@ class Opened(py_trees.behaviour.Behaviour):
     def update(self):
         if self.outcome is None:
             d = joints("kitchen").get(DRAWER, 0.0)
-            self.outcome, self.t = Status.SUCCESS if d >= OPENED * TRAVEL else Status.FAILURE, lobby.time()
+            ok = d <= CLOSED if self.shut else d >= OPENED * TRAVEL
+            self.outcome, self.t = Status.SUCCESS if ok else Status.FAILURE, lobby.time()
             self.feedback_message = f"the drawer {d * 100:.0f} cm out"
             if self.wait:
                 print(f"{self.name}: {'ok' if self.outcome == Status.SUCCESS else 'failed'}: {self.feedback_message}")
@@ -535,6 +538,19 @@ def open_drawer():
                 step("park"), step("open", DRAWER_BODY), Opened("open the drawer: check", wait=CHECK_WAIT)]), TRIES)])
 
 
+def close_drawer():
+    """The drawer pushed shut (lobby_cram's "close": CRAM's CloseAction by its handle),
+    parked first, again if it is still out more than CLOSED (TRIES); then parked."""
+    return py_trees.composites.Sequence("the drawer shut, parked", memory=True, children=[
+        py_trees.composites.Selector("the drawer shut", memory=True, children=[
+            Opened("the drawer shut already?", shut=True),
+            py_trees.decorators.Retry("close the drawer, again if it fails", py_trees.composites.Sequence(
+                "park, close the drawer", memory=True, children=[
+                    step("park"), step("close", DRAWER_BODY),
+                    Opened("close the drawer: check", wait=CHECK_WAIT, shut=True)]), TRIES)]),
+        step("park")])
+
+
 def take_out(obj):
     """`obj` picked up (parked first; not if it is held already: Held), the arms parked
     after (it lifted out, held before GARMI), then checked (Check), again if it fails
@@ -562,6 +578,7 @@ steps = py_trees.composites.Sequence("GARMI's steps", memory=True, children=[
     open_drawer(),     # (GARMI opens the drawer)
     take_out("bowl"),  # (and takes the bowl out)
     onto_tray("bowl"),  # (and puts it on the tray the G1 holds)
+    close_drawer(),     # (and shuts the drawer)
 ])
 spawn = lobby.Spawn("kitchen, table, tray, bowl, GARMI and G1", things)
 root = py_trees.composites.Sequence("GARMI (CRAM) and G1 (teleoperated): the bowl onto the tray", memory=True, children=[

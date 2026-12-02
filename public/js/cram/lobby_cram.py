@@ -2193,6 +2193,32 @@ def garmi_sync(base, joints, poses=None, env_joints=None, held_here=None, passiv
         return _failed(e)
 
 
+def _move_and_close(drawer_body, arm, context):
+    """The drawer whose body is `drawer_body` closed by its handle: coraplex's
+    MoveAndOpenAction.from_handle_by_closest_grasps with CloseAction for its OpenAction
+    (coraplex has no MoveAndCloseAction: the drive to where the handle can be worked from,
+    the turn to it, the handle grasped by the grasps closest to the robot there, pushed to
+    CloseAction's closed_joint_position, 1 cm out, let go)."""
+    import inspect
+    from coraplex.robot_plans.plan_transformations import MoveAndOpenAction
+    from coraplex.robot_plans.actions.core.container import CloseAction
+    from coraplex.datastructures.enums import ReachFraction
+    P = inspect.getmodule(MoveAndOpenAction)  # (its names: a, variable, flat_variable, GraspsByCloseness, ...)
+    from semantic_digital_twin.semantic_annotations.semantic_annotations import Drawer
+    world = GARMI["world"]
+    [drawer] = [d for d in world.get_semantic_annotations_by_type(Drawer) if d.root.name.name == drawer_body]
+    handle_pose = Pose(reference_frame=drawer.handle.root)
+    standing = P.variable(Pose, domain=P.ReachabilityLocation(target_pose=handle_pose, arm=arm,
+                                                              reach_fraction=ReachFraction.ACCESSING, context=context))
+    return P.a(P.MoveAndOpenAction)(
+        navigate=P.a(P.NavigateAction)(target_location=standing),
+        face_and_look_at=P.a(P.FaceAndLookAtAction)(face_at=P.a(P.FaceAtAction)(target=handle_pose),
+                                                    look_at=P.a(P.LookAtAction)(target=handle_pose)),
+        open_container=P.a(CloseAction)(grasp=P.flat_variable(P.GraspsByCloseness(drawer.handle, standing,
+                                                                                    P.GraspsByCloseness.number_of_grasps)),
+                                        arm=arm))
+
+
 def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=1, drive_base=True,
               reset=None, env_joints=None, sync="tolerant", held_here=None, passive_state=None, held_pose="lobby", obj_tol=0.0,
               place_above=None, place_yaw=None):
@@ -2202,7 +2228,8 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
     drawer's body, its Drawer's handle grasped and pulled: MoveAndOpenAction by the grasps
     closest to where GARMI stands), "pick" (`obj`:
     MoveAndPickUpAction by the grasps closest to where GARMI stands, a drawer it lies in
-    opened first) or "place" (`obj`, held, at `target` [x, y, z]: TransportAction's
+    opened first), "close" (`obj`: a drawer's body, pushed shut by its handle: as "open",
+    with CloseAction: _move_and_close) or "place" (`obj`, held, at `target` [x, y, z]: TransportAction's
     MoveAndPlaceAction, carried there upright). Returns garmi_transport's Reply (a step
     failing part way: ok False and what it did till then), with held: the objects CRAM's
     GARMI holds after it, and synced: what of the lobby's state was taken (SYNC_TOL).
@@ -2252,6 +2279,8 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
                 from semantic_digital_twin.semantic_annotations.semantic_annotations import Drawer
                 [drawer] = [d for d in world.get_semantic_annotations_by_type(Drawer) if d.root.name.name == obj]
                 return [MoveAndOpenAction.from_handle_by_closest_grasps(drawer.handle, right, context)]
+            if action == "close":
+                return [_move_and_close(obj, right, context)]
             if action == "pick":
                 return [MoveAndPickUpAction.from_graspable_by_closest_grasps(graspable=thing(), arm=right, context=context)]
             if action == "place":
@@ -2273,7 +2302,7 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
                                                                 look_at=T.a(T.LookAtAction)(target=goal)),
                     place=T.a(T.PlaceAction)(object_designator=thing(), target_location=goal,
                                              **({} if place_above is None else {"retreat_distance": float(place_above)})))]
-            raise ValueError(f"no action {action} (park, open, pick, place)")
+            raise ValueError(f"no action {action} (park, open, close, pick, place)")
         out = _garmi_run(world, robot, nodes, GARMI["objects"], collision_avoidance, stride, drive_base)
         out.update(held=_garmi_held(world, robot), synced=synced, secs=round(time.time() - t0, 2))
         return out
