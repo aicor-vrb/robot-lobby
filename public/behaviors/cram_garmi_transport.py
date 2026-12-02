@@ -72,6 +72,9 @@ LIFTED = 0.03                # m: and this much over where it lay
 NEAR = 0.10                  # m: a placed object this close to its target is on it
 CHECK = True                 # a pick's and a place's outcome checked in the lobby (Check: a failed one tried again);
                              # off: each step done once CRAM's plan has played (only CRAM's own failures tried again)
+SYNC = "full"                # before every step, CRAM's world from the lobby's: "full", all of it (GARMI's base and joints,
+                             # the drawers, the objects: those in a hand here, in CRAM's hand as here; lobby_cram.garmi_act's
+                             # sync); "tolerant", only what is far off (SYNC_TOL), the objects lying free (after a failure: all)
 CHECK_WAIT = 10.0             # s (simulated): the tree waits this long after each check (its log, and the step's rows, seen)
 HANDS = ("left_fr3_hand", "right_fr3_hand")
 LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
@@ -96,6 +99,12 @@ def hand_off(name):
     """How far the object `name` is from GARMI's nearer hand (m)."""
     p = obj_pose(name)[:3]
     return min(math.dist(p, [b["x"], b["y"], b["z"]]) for b in (lobby.body(f"{plan['garmi']}/{h}") for h in HANDS) if b)
+
+
+def in_hand(name):
+    """Whether the object `name` is in a hand here: HELD of it, LIFTED over where it lay at first."""
+    lay = state.get("lay", {}).get(name)
+    return hand_off(name) <= HELD and (lay is None or obj_pose(name)[2] - lay[2] >= LIFTED)
 
 
 class Ready(py_trees.behaviour.Behaviour):
@@ -138,7 +147,11 @@ def start_cell():
 def act_cell(action, obj=None):
     p = lobby.pose(plan["garmi"])
     again = {}
-    if state["failed"]:  # (CRAM's world back to the lobby's: what no hand holds here, the drawers)
+    if SYNC == "full":  # (all of it, every step: no reset after a failure needed)
+        state["failed"] = False
+        again = {"sync": "full", "held_here": [n for n in ("bowl", "spoon") if in_hand(n)],
+                 "env_joints": joints("apartment", "drawer")}
+    elif state["failed"]:  # (CRAM's world back to the lobby's: what no hand holds here, the drawers)
         again = {"reset": [n for n in ("bowl", "spoon") if hand_off(n) > HELD],
                  "env_joints": joints("apartment", "drawer")}
         state["failed"] = False
@@ -209,8 +222,12 @@ class Execute(py_trees.behaviour.Behaviour):
         self.clock, self.prev, self.since = 0.0, lobby.time(), lobby.time()
         n, dt = len(self.t["ctrl"]), self.t["dt"]
         sy = self.t.get("synced") or {}
+        h = sy.get("held") or {}
         print(f"{self.name}: {n} steps of {dt} s ({n * dt:.0f} s)"
-              + (f"; the lobby's base, {sy.get('joints', 0)} joints taken" if sy.get("base") else f"; {sy.get('joints', 0)} joints taken" if sy else ""))
+              + (f"; the lobby's base, {sy.get('joints', 0)} joints taken" if sy.get("base") else f"; {sy.get('joints', 0)} joints taken" if sy else "")
+              + (f"; in the hand as here: {', '.join(h['moved'])}" if h.get("moved") else "")
+              + (f"; in the hand as CRAM has it: {h['kept']}" if h.get("kept") else "")
+              + (f"; in a hand here, not CRAM's: {', '.join(h['not_cram'])}" if h.get("not_cram") else ""))
 
     def terminate(self, new_status):
         if plan.get("garmi"):
@@ -295,8 +312,8 @@ class Held(py_trees.behaviour.Behaviour):
         self.obj = obj
 
     def update(self):
-        o, lay = self.obj, state.get("lay", {}).get(self.obj)
-        held = o in state.get("held", []) and hand_off(o) <= HELD and (lay is None or obj_pose(o)[2] - lay[2] >= LIFTED)
+        o = self.obj
+        held = o in state.get("held", []) and in_hand(o)
         self.feedback_message = "yes" if held else "no"
         if held:
             print(f"{o}: held already (by CRAM's GARMI and here, {hand_off(o) * 100:.0f} cm from the hand): not picked again")

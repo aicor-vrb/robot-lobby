@@ -1634,16 +1634,72 @@ def _lobby_garmi_xml(path, tmp):
     return out
 
 
-_LOBBY_GARMI = {}  # LobbyGarmi's class, and the model it is read from (set by garmi_world)
+GARMI_SELF_BUFFER = 0.03  # m: GARMI's links keep this far from each other (CRAM's Garmi's AvoidSelfCollisions)
+GARMI_SELF_SAMPLES = 200  # random poses _self_collision_allowed tries
+GARMI_SELF_ALWAYS = 0.95  # a pair this near in this share of them: neighbours the joints cannot part
+
+
+def _self_collision_allowed(xml, buffer, samples=GARMI_SELF_SAMPLES, always=GARMI_SELF_ALWAYS, seed=0):
+    """The pairs of the MJCF `xml`'s colliding bodies a self-collision avoidance keeping
+    `buffer` m between its links leaves out, as MoveIt's setup assistant would: those
+    MuJoCo never collides (a body and its parent, welded together or not; its
+    <exclude>s), those within `buffer` of each other in `always` of `samples` random
+    poses (its joints within their ranges: neighbours that cannot be parted), and those
+    of one hand (its fingers close on each other). {(name, name)}: MuJoCo's body names."""
+    import itertools
+    m = mujoco.MjModel.from_xml_path(xml)
+    d = mujoco.MjData(m)
+    geoms = defaultdict(list)
+    for g in range(m.ngeom):
+        if m.geom_contype[g] or m.geom_conaffinity[g]:
+            geoms[int(m.geom_bodyid[g])].append(g)
+    weld, parent = m.body_weldid, m.body_parentid
+    excluded = {int(x) for x in m.exclude_signature}
+
+    def never(a, b):
+        wa, wb = weld[a], weld[b]
+        return (wa == wb or (parent[wa] and weld[parent[wa]] == wb) or (parent[wb] and weld[parent[wb]] == wa)
+                or ((a << 16) + b) in excluded or ((b << 16) + a) in excluded)
+
+    def hand(b):  # (the <side>_fr3_hand a body is in, if any)
+        while b:
+            if m.body(b).name.endswith("_hand"):
+                return b
+            b = parent[b]
+        return None
+    fromto = np.zeros(6)
+
+    def near(a, b):
+        return min(mujoco.mj_geomDistance(m, d, g1, g2, buffer, fromto) for g1 in geoms[a] for g2 in geoms[b]) < buffer
+    pairs = list(itertools.combinations(sorted(geoms), 2))
+    allowed = {(a, b) for a, b in pairs if never(a, b) or (hand(a) and hand(a) == hand(b))}
+    joints = [j for j in range(m.njnt) if m.jnt_type[j] in (mujoco.mjtJoint.mjJNT_SLIDE, mujoco.mjtJoint.mjJNT_HINGE)]
+    rng, count = np.random.default_rng(seed), defaultdict(int)
+    checked = [p for p in pairs if p not in allowed]
+    for _ in range(samples):
+        for j in joints:
+            lo, hi = m.jnt_range[j] if m.jnt_limited[j] else (-math.pi, math.pi)
+            d.qpos[m.jnt_qposadr[j]] = rng.uniform(lo, hi)
+        mujoco.mj_kinematics(m, d)
+        for p in checked:
+            if near(*p):
+                count[p] += 1
+    allowed |= {p for p, k in count.items() if k >= always * samples}
+    return {(m.body(a).name, m.body(b).name) for a, b in allowed}
+
+
+_LOBBY_GARMI = {}  # LobbyGarmi's class, the model it is read from (set by garmi_world), and CRAM's copy of it (xml)
 
 
 def _lobby_garmi_class():
     """Garmi read from the lobby's MJCF (_lobby_garmi_xml) instead of its URDF. Its
-    collision rules: Garmi's, but none between its own links (Garmi's are its SRDF's,
-    which names the URDF's collision links: the lobby's model has others)."""
+    collision rules: Garmi's, its links kept GARMI_SELF_BUFFER from each other but for the
+    pairs _self_collision_allowed finds in the lobby's model (Garmi's are its SRDF's, of
+    the URDF's collision links: the lobby's model has others)."""
     if "cls" in _LOBBY_GARMI:
         return _LOBBY_GARMI["cls"]
-    from semantic_digital_twin.collision_checking.collision_rules import AvoidExternalCollisions
+    from semantic_digital_twin.collision_checking.collision_matrix import CollisionCheck
+    from semantic_digital_twin.collision_checking.collision_rules import AvoidExternalCollisions, AvoidSelfCollisions, SelfCollisionMatrixRule
     from semantic_digital_twin.robots.garmi import Garmi
 
     @dataclass(eq=False)
@@ -1651,7 +1707,8 @@ def _lobby_garmi_class():
         @classmethod
         def from_description(cls):
             import tempfile
-            world = MJCFParser.from_file(_lobby_garmi_xml(_LOBBY_GARMI["path"], tempfile.mkdtemp(prefix="lobby_garmi_"))).create_world()
+            _LOBBY_GARMI["xml"] = _lobby_garmi_xml(_LOBBY_GARMI["path"], tempfile.mkdtemp(prefix="lobby_garmi_"))
+            world = MJCFParser.from_file(_LOBBY_GARMI["xml"]).create_world()
             with world.modify_world():
                 world.root.name = PrefixedName("base_link")
             return cls.from_world(world)
@@ -1662,6 +1719,17 @@ def _lobby_garmi_class():
             # (the base's shell keeps a wider berth, as Garmi's: its covers, here the chassis)
             cm.add_default_rule(AvoidExternalCollisions(buffer_zone_distance=0.2, violated_distance=0.05, robot=self,
                                                         body_subset={self._world.get_body_in_branch_by_name(self.root, "chassis_link")}))
+            # (its links clear of each other: an arm not through its body, nor through the other arm)
+            allowed = set()
+            for a, b in _self_collision_allowed(_LOBBY_GARMI["xml"], GARMI_SELF_BUFFER):
+                try:
+                    ba, bb = (self._world.get_body_in_branch_by_name(self.root, n) for n in (a, b))
+                except Exception:
+                    continue  # (a body CRAM's world has not: none of GARMI's)
+                if ba.has_collision() and bb.has_collision():
+                    allowed.add(CollisionCheck.create_for_bodies_with_collision(ba, bb))
+            cm.add_ignore_collision_rule(SelfCollisionMatrixRule(allowed_collision_pairs=allowed))
+            cm.add_default_rule(AvoidSelfCollisions(buffer_zone_distance=GARMI_SELF_BUFFER, violated_distance=0.0, robot=self))
     # (CRAM names a semantic annotation's type by its module and finds it by importing
     # that, merging worlds: this kernel's namespace is no module. Kept with Garmi's own.)
     import semantic_digital_twin.robots.garmi as garmi_module
@@ -1950,8 +2018,39 @@ def _garmi_reset(world, names, poses, env_joints):
     return out
 
 
+def _garmi_held(world, robot):
+    """The objects of GARMI's world (garmi_start's) CRAM's GARMI holds: below its root."""
+    held = []
+    for n in GARMI["objects"]:
+        p = world.get_body_by_name(n).parent_connection.parent
+        while p is not None and p is not robot.root and p is not world.root:
+            c = getattr(p, "parent_connection", None)
+            p = c.parent if c is not None else None
+        if p is robot.root:
+            held.append(n)
+    return held
+
+
+def _garmi_sync_held(world, names, poses):
+    """The objects `names` CRAM's GARMI holds, where the lobby has them (`poses`): in the
+    hand as they are in the lobby's. Returns {moved: those moved, kept: those whose
+    pose CRAM's grasp would not take, with why}."""
+    out = {"moved": [], "kept": {}}
+    for n in names:
+        if n not in (poses or {}):
+            continue
+        body = world.get_body_by_name(n)
+        try:
+            with world.modify_world():
+                body.parent_connection.origin = HomogeneousTransformationMatrix(data=_object_pose(poses[n], None), reference_frame=world.root)
+            out["moved"].append(n)
+        except Exception as e:  # (a connection whose origin cannot be set: as CRAM's grasp has it)
+            out["kept"][n] = f"{type(e).__name__}: {e}"
+    return out
+
+
 def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=1, drive_base=True,
-              reset=None, env_joints=None):
+              reset=None, env_joints=None, sync="tolerant", held_here=None):
     """One step of the GARMI demo, planned from the lobby's state now (GARMI's `base` [x,
     y, yaw] and `joints`, the objects' `poses` {name: pose}: those lying free; what CRAM
     holds, or has in a drawer, stays as CRAM has it): "park" (both arms), "pick" (`obj`:
@@ -1962,15 +2061,28 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
     GARMI holds after it, and synced: what of the lobby's state was taken (SYNC_TOL).
     reset (a step tried again, its last try failed): the objects to put back where the
     lobby has them, out of CRAM's hands, and the apartment's joints `env_joints` taken
-    (_garmi_reset; synced.reset what was)."""
+    (_garmi_reset; synced.reset what was). sync "full": all of the lobby's state taken
+    before every step: the base and every joint (no SYNC_TOL), the drawers (`env_joints`),
+    every object not in a hand here (not in `held_here`) where the lobby has it, out of
+    CRAM's hands, and those CRAM holds and a hand here does too, in the hand as here
+    (_garmi_sync_held; synced.held); `reset` not used."""
     from coraplex.robot_plans.actions.composite.transporting import MoveAndPickUpAction, TransportAction
     if GARMI is None:
         return Reply(ok=False, error="no GARMI world: garmi_start(...) first")
     t0 = time.time()
     try:
         world, robot, kinds = GARMI["world"], GARMI["robot"], GARMI["kinds"]
-        reset_ = _garmi_reset(world, reset, poses, env_joints) if (reset or env_joints) else None
-        synced = _garmi_sync(world, robot, base, joints, poses, SYNC_TOL)
+        if sync == "full":
+            here = set(held_here or [])
+            reset_ = _garmi_reset(world, [n for n in GARMI["objects"] if n not in here], poses, env_joints)
+            synced = _garmi_sync(world, robot, base, joints, poses, (0.0, 0.0, 0.0))
+            synced["held"] = _garmi_sync_held(world, [n for n in _garmi_held(world, robot) if n in here], poses)
+            synced["held"]["not_cram"] = sorted(here - set(_garmi_held(world, robot)))  # (in a hand here, not CRAM's)
+        elif sync == "tolerant":
+            reset_ = _garmi_reset(world, reset, poses, env_joints) if (reset or env_joints) else None
+            synced = _garmi_sync(world, robot, base, joints, poses, SYNC_TOL)
+        else:
+            raise ValueError(f"no sync {sync!r} (tolerant, full)")
         if reset_:
             synced["reset"] = reset_
         right = robot.get_right_arm_if_specified()
@@ -1989,16 +2101,7 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
                 return [TransportAction.from_graspable_by_closest_grasps(thing(), goal, right, context).place]
             raise ValueError(f"no action {action} (park, pick, place)")
         out = _garmi_run(world, robot, nodes, GARMI["objects"], collision_avoidance, stride, drive_base)
-        roots = {id(robot.root)}
-        held = []
-        for n in GARMI["objects"]:  # (held: below GARMI's root)
-            p = world.get_body_by_name(n).parent_connection.parent
-            while p is not None and id(p) not in roots and p is not world.root:
-                c = getattr(p, "parent_connection", None)
-                p = c.parent if c is not None else None
-            if p is not None and id(p) in roots:
-                held.append(n)
-        out.update(held=held, synced=synced, secs=round(time.time() - t0, 2))
+        out.update(held=_garmi_held(world, robot), synced=synced, secs=round(time.time() - t0, 2))
         return out
     except Exception as e:
         return _failed(e)
