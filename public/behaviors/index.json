@@ -1,4 +1,5 @@
 [
+ {"name": "Garmi Handover by CRAM", "file": "cram_garmi_tray.py" },
  {"name": "Panda pick & place by CRAM", "file": "cram_panda_pick.py" },
  {"name": "Panda pick & place by CRAM, in lockstep with the physics", "file": "cram_panda_lockstep.py" },
  {"name": "SO-ARM101 pick & place by CRAM", "file": "cram_so101_pick.py" },

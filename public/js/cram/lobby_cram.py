@@ -976,9 +976,10 @@ def _passive_xml(path, tmp):
     """A robot CRAM does not control (`path`: its MJCF), as CRAM's world takes it in (a
     copy in `tmp`, the lobby's unchanged): the joints of its root bodies a free joint
     instead (a planar base's x, y and yaw: CRAM's MJCF reader takes several joints in one
-    body for one; Scene.sync puts the base where the lobby's joints have it), its actuators and
-    keyframes too. Returns the copy's path and the joints taken out, {root body: [(name,
-    type, axis)]}."""
+    body for one; Scene.sync puts the base where the lobby's joints have it; a free joint, a
+    walking robot's, kept, named <root>_pose: its pose set as a whole), its actuators and
+    keyframes taken out. Returns the copy's path and the joints taken out, {root body: [(name,
+    type, axis)]} (a free one's: [])."""
     import xml.etree.ElementTree as ET
     tree = ET.parse(path)
     top = tree.getroot()
@@ -991,11 +992,13 @@ def _passive_xml(path, tmp):
     for b in top.find("worldbody").findall("body"):
         for j in [j for j in b if j.tag in ("joint", "freejoint")]:
             if j.tag == "freejoint" or j.get("type") == "free":
-                raise ValueError(f"{b.get('name')}: a free joint (a passive robot's base: planar joints)")
+                j.set("name", f"{b.get('name')}_pose")
+                gone.setdefault(b.get("name"), [])
+                continue
             gone.setdefault(b.get("name"), []).append(
                 (j.get("name"), j.get("type") or "hinge", [float(v) for v in (j.get("axis") or "0 0 1").split()]))
             b.remove(j)
-        if b.get("name") in gone:  # (a free joint instead: CRAM's 6-DoF connection, its pose set as an object's)
+        if gone.get(b.get("name")):  # (a free joint instead: CRAM's 6-DoF connection, its pose set as an object's)
             b.insert(0, ET.Element("freejoint", name=f"{b.get('name')}_pose"))
     for t in ("actuator", "keyframe"):
         for e in list(top.iter(t)):
@@ -1470,6 +1473,14 @@ def _object_mesh(model, out):
         f = m.mesh_face[m.mesh_faceadr[k]:m.mesh_faceadr[k] + m.mesh_facenum[k]]
         R, p = d.geom_xmat[g].reshape(3, 3), d.geom_xpos[g]
         meshes.append(trimesh.Trimesh(((v @ R.T + p) - p0) @ R0, f, process=False))
+    if not meshes:  # (no visual mesh: one made of boxes, e.g. the wooden tray: its colliding boxes)
+        for g in range(m.ngeom):
+            if m.geom_type[g] != mujoco.mjtGeom.mjGEOM_BOX or not (m.geom_contype[g] or m.geom_conaffinity[g]):
+                continue
+            T = np.eye(4)
+            T[:3, :3] = R0.T @ d.geom_xmat[g].reshape(3, 3)
+            T[:3, 3] = R0.T @ (d.geom_xpos[g] - p0)
+            meshes.append(trimesh.creation.box(extents=2 * m.geom_size[g], transform=T))
     trimesh.util.concatenate(meshes).export(out)
     return out
 
@@ -1489,9 +1500,10 @@ TURNED = set()  # the drawers' joints _cram_env turned the other way (CRAM's pos
 def _cram_env(path, tmp):
     """The environment at `path` as CRAM is to read it (a copy in `tmp`, the lobby's
     model unchanged): each drawer (a body with a slide joint whose range goes below 0
-    to 0) with its joint turned the other way (CRAM has a drawer closed at its lower
-    limit) and its handle in a body of its own, <drawer>_handle (CRAM opens a drawer by its
-    handle): the drawer's own handle, its collision geoms farthest out the way it opens (the
+    to 0, or from 0 up) with its handle in a body of its own, <drawer>_handle (CRAM opens a
+    drawer by its handle), and, one whose range goes below 0, its joint turned the other way
+    (CRAM has a drawer closed at its lower limit; one from 0 up is so already: it opens along
+    its axis): the drawer's own handle, its collision geoms farthest out the way it opens (the
     bar, and what is within 3 cm of it: its posts), moved into that body at the bar's centre;
     a bar 14 cm wide 2.5 cm before its front only where it has none (a flat front)."""
     import xml.etree.ElementTree as ET
@@ -1508,16 +1520,18 @@ def _cram_env(path, tmp):
     bodies = {b.get("name"): b for b in top.iter("body")}
     for j in range(m.njnt):
         lo, hi = m.jnt_range[j]
-        if m.jnt_type[j] != mujoco.mjtJoint.mjJNT_SLIDE or not (lo < 0 and abs(hi) < 1e-9):
+        below, above = lo < 0 and abs(hi) < 1e-9, abs(lo) < 1e-9 and hi > 0  # (closed at 0: opening the other way, along its axis)
+        if m.jnt_type[j] != mujoco.mjtJoint.mjJNT_SLIDE or not (below or above):
             continue
         b = m.jnt_bodyid[j]
         name = m.body(b).name
         el = next(e for e in bodies[name].iter("joint") if e.get("name") == m.joint(j).name)
         axis = np.array([float(v) for v in (el.get("axis") or "0 0 1").split()])
-        el.set("axis", " ".join(f"{-v:g}" for v in axis))
-        el.set("range", f"0 {-lo:g}")
-        TURNED.add(m.joint(j).name)
-        out = -axis / np.linalg.norm(axis)
+        if below:
+            el.set("axis", " ".join(f"{-v:g}" for v in axis))
+            el.set("range", f"0 {-lo:g}")
+            TURNED.add(m.joint(j).name)
+        out = (-axis if below else axis) / np.linalg.norm(axis)
         # its own handle: its small collision geoms farthest out (the bar), with those near it
         els = [e for e in bodies[name] if e.tag == "geom"]
         gs = [g for g in range(m.ngeom) if m.geom_bodyid[g] == b]
@@ -1739,12 +1753,17 @@ def _lobby_garmi_class():
     return LobbyGarmi
 
 
-def garmi_world(base, joints, objects, env, drive=(0.1, 0.1), robot=None):
+def garmi_world(base, joints, objects, env, drive=(0.1, 0.1), robot=None, passive=None):
     """garmi_transport's CRAM world: the apartment, the objects, GARMI (as its
     arguments; `robot`: the lobby's model of it, e.g. "mjcf_assets/robots/aicor/
     garmi_planar/garmi_planar.xml", read as _lobby_garmi_xml has it: CRAM plans with the
     lobby's GARMI, its links and its TCP; None: CRAM's own, from garmi_description's
-    URDF). Returns (world, robot, kinds)."""
+    URDF). An object named neither "bowl" nor "spoon" is a body of no semantic
+    annotation (e.g. a tray: what CRAM's GARMI keeps clear of and puts things on).
+    passive: robots CRAM does not control {name: [model, x, y, z, yaw]} (e.g. a G1 a
+    person teleoperates: _passive_xml's, its base a free joint), where the lobby has them
+    (_garmi_passive_sync). Returns (world, robot, kinds); world._lobby_passive {name: its
+    root body}."""
     import tempfile
     from semantic_digital_twin.reasoning.world_reasoner import WorldReasoner
     from semantic_digital_twin.robots.garmi import Garmi
@@ -1787,8 +1806,19 @@ def garmi_world(base, joints, objects, env, drive=(0.1, 0.1), robot=None):
         parent_T = np.linalg.inv(p.global_pose.to_np()) @ M
         spec = BodySpecification.mesh(name, mesh,
                                       parent_T_self=HomogeneousTransformationMatrix(data=parent_T))
-        kinds[name].get_annotation_specification(name, spec, parent_connection_specification=Connection6DoFSpecification()
-                                                 ).spawn(world, parent=p)
+        if name in kinds:
+            kinds[name].get_annotation_specification(name, spec, parent_connection_specification=Connection6DoFSpecification()
+                                                     ).spawn(world, parent=p)
+        else:  # (no annotation: a body on a 6-DoF connection, its pose the lobby's)
+            spec.connection_specification = Connection6DoFSpecification()
+            spec.spawn(world, parent=p)
+    world._lobby_passive = {}
+    for n, (model, *at) in (passive or {}).items():
+        path, gone = _passive_xml(ASSETS + model.removeprefix("mjcf_assets/"), tempfile.mkdtemp(prefix="lobby_passive_"))
+        pw = MJCFParser.from_file(path).create_world()
+        [root_name] = list(gone) if gone else [next(b for b in pw.bodies if b is not pw.root).name.name]
+        world.merge_world_at_pose(pw, _tf(*[float(v) for v in at]))
+        world._lobby_passive[n] = world.get_body_by_name(root_name)
     x, y, yaw = [float(v) for v in base]
     kind = Garmi
     if robot:
@@ -1857,12 +1887,39 @@ def _garmi_sync(world, robot, base, joints, poses=None, tol=(0.0, 0.0, 0.0)):
     return out
 
 
+def _garmi_passive_sync(world, state):
+    """The robots CRAM does not control (garmi_world's passive) where the lobby has them:
+    `state` {name: {"pose": [x, y, z, qw, qx, qy, qz] (its root body's), "joints": {name:
+    position}}}. Returns how many joints were taken."""
+    k = 0
+    for n, s in (state or {}).items():  # (its pose and its joints: the world's state, no change of the world's model)
+        body = getattr(world, "_lobby_passive", {}).get(n)
+        if body is None:
+            continue
+        if s.get("pose"):
+            body.parent_connection.origin = HomogeneousTransformationMatrix(data=_pose_matrix(s["pose"]).to_np(),
+                                                                            reference_frame=world.root)
+        for j, q in (s.get("joints") or {}).items():
+            try:
+                world.state[world.get_connection_by_name(j).raw_dof.id].position = float(q)
+                k += 1
+            except Exception:
+                pass  # (a joint CRAM does not know: its base's, a free one)
+    world.notify_state_change()
+    return k
+
+
+OPEN_ENOUGH = 0.7  # a drawer pulled out this share of its travel is open (OpenDrawerBeforeMoveAndPickUp's minimum_opening_ratio,
+                  # 0.9 by default: the lobby's drawer, pulled by a grasp that slips some, may stop short of that, and is opened again)
+
+
 def _garmi_context(world, robot):
     from coraplex.plans.context_extensions import StatementGrounding
     from coraplex.plans.plan_transformation import PlanRewriting
     from coraplex.robot_plans.plan_transformations import OpenDrawerBeforeMoveAndPickUp
     return StatechartContext.with_extensions(world, [
-        RobotAccess(robot=robot), StatementGrounding(), PlanRewriting(transformations=[OpenDrawerBeforeMoveAndPickUp()])])
+        RobotAccess(robot=robot), StatementGrounding(),
+        PlanRewriting(transformations=[OpenDrawerBeforeMoveAndPickUp(minimum_opening_ratio=OPEN_ENOUGH)])])
 
 
 def _garmi_run(world, robot, make_nodes, objects, collision_avoidance=True, stride=1, drive_base=True):
@@ -1971,28 +2028,39 @@ def garmi_transport(base, joints, objects, targets, env, drive=(0.1, 0.1), colli
 GARMI = None  # garmi_start's {world, robot, kinds, objects, parents}
 
 
-def garmi_start(base, joints, objects, env, drive=(0.1, 0.1), robot=None, live=True):
+def garmi_start(base, joints, objects, env, drive=(0.1, 0.1), robot=None, live=True, passive=None, passive_state=None, env_joints=None):
     """CRAM's world for garmi_act (as garmi_transport's: `objects` {name: [model, pose,
-    parent, level]}, `env` the apartment; `robot`: garmi_world's), kept between the steps.
+    parent, level]}, `env` the apartment; `robot` and `passive`: garmi_world's;
+    passive_state: where the lobby has those, _garmi_passive_sync's; env_joints: the
+    environment's joints as the lobby has them, a drawer as open), kept between the steps.
     live: the world served to the cramera viewer, each step's plan published with it
-    (_live_serve). Returns Reply {ok, secs, live, live_error} or {ok: False, error}."""
+    (_live_serve). Returns Reply {ok, secs, live, live_error, drawers (those CRAM found,
+    with their handles: {drawer: handle or None})} or {ok: False, error}."""
     global GARMI
     t0 = time.time()
     try:
-        world, robot, kinds = garmi_world(base, joints, objects, env, drive, robot)
+        world, robot, kinds = garmi_world(base, joints, objects, env, drive, robot, passive)
         GARMI = {"world": world, "robot": robot, "kinds": kinds, "objects": list(objects),
                  "parents": {n: o[2] for n, o in objects.items()}}
-        return Reply(ok=True, secs=round(time.time() - t0, 2), **_live_serve(world, live))
+        if env_joints:
+            _garmi_reset(world, [], {}, env_joints)
+        _garmi_passive_sync(world, passive_state)
+        from semantic_digital_twin.semantic_annotations.semantic_annotations import Drawer
+        drawers = {d.root.name.name: d.handle and d.handle.root.name.name for d in world.get_semantic_annotations_by_type(Drawer)}
+        return Reply(ok=True, secs=round(time.time() - t0, 2), drawers=drawers, passive=sorted(world._lobby_passive),
+                     **_live_serve(world, live))
     except Exception as e:
         GARMI = None
         return _failed(e)
 
 
-def _garmi_reset(world, names, poses, env_joints):
+def _garmi_reset(world, names, poses, env_joints, obj_tol=0.0):
     """Before a step tried again: the objects `names` back where the lobby has them
     (`poses`), let go of by CRAM's hands, under the parent garmi_start gave them (the
     world, a drawer); the apartment's joints `env_joints` {name: lobby's position} (a
-    drawer as open as the lobby's). Returns what was reset: {objects, joints}."""
+    drawer as open as the lobby's). obj_tol (m): an object no CRAM hand holds left where
+    CRAM has it if the lobby's is this near (one just put down: the lobby's, some mm off,
+    may put CRAM's fingers, still at it, into it). Returns what was reset: {objects, joints}."""
     out = {"objects": [], "joints": 0}
     with world.modify_world():
         for j, q in (env_joints or {}).items():
@@ -2007,11 +2075,14 @@ def _garmi_reset(world, names, poses, env_joints):
         if name not in (poses or {}) or not world.is_kinematic_structure_entity_in_world_by_name(name):
             continue
         body = world.get_body_by_name(name)
+        M = _object_pose(poses[name], getattr(world, "_lobby_levels", {}).get(name))
+        if obj_tol and name not in _garmi_held(world, GARMI["robot"]) \
+                and np.linalg.norm(M[:3, 3] - body.global_pose.to_np()[:3, 3]) < obj_tol:
+            continue
         parent_name = GARMI["parents"].get(name)
         parent = world.get_body_by_name(parent_name) if parent_name else world.root
         if body.parent_connection.parent is not parent:
             world.move_branch(body, parent)
-        M = _object_pose(poses[name], getattr(world, "_lobby_levels", {}).get(name))
         with world.modify_world():
             body.parent_connection.origin = HomogeneousTransformationMatrix(data=M, reference_frame=world.root)
         out["objects"].append(name)
@@ -2049,11 +2120,79 @@ def _garmi_sync_held(world, names, poses):
     return out
 
 
+def _garmi_sync_full(world, robot, base, joints, poses, env_joints, held_here, held_pose="lobby", obj_tol=0.0):
+    """All of the lobby's state in CRAM's world (garmi_act's sync "full"): GARMI's base and
+    joints, the environment's joints (the drawers), every object not in a hand here (not
+    in `held_here`) where the lobby has it, out of CRAM's hands, and those CRAM holds and a
+    hand here does too, in the hand as here (held_pose "lobby"; "cram": as CRAM's grasp has
+    it: the lobby's, some mm off, may put CRAM's fingers into it, and its next plan starts in
+    collision); obj_tol: _garmi_reset's. Returns what was taken (garmi_act's synced)."""
+    here = set(held_here or [])
+    reset_ = _garmi_reset(world, [n for n in GARMI["objects"] if n not in here], poses, env_joints, obj_tol)
+    synced = _garmi_sync(world, robot, base, joints, poses, (0.0, 0.0, 0.0))
+    held = _garmi_held(world, robot)
+    synced["held"] = _garmi_sync_held(world, [n for n in held if n in here], poses) if held_pose == "lobby" else {"moved": [], "kept": {}}
+    synced["held"]["not_cram"] = sorted(here - set(held))  # (in a hand here, not CRAM's)
+    synced["reset"] = reset_
+    return synced
+
+
+def garmi_sync(base, joints, poses=None, env_joints=None, held_here=None, passive_state=None, held_pose="lobby", obj_tol=0.0):
+    """CRAM's world (garmi_start's) to the lobby's state now, nothing planned: as garmi_act's
+    sync "full" and passive_state, between the steps and while they play (the cramera
+    viewer following the lobby: it shows CRAM's world as it changes), but what CRAM holds
+    and no hand here does stays in its hand (a plan playing: the next garmi_act takes the
+    lobby's state as it does); the world's state only, set at once (no
+    world.modify_world: some 70 ms each). Returns Reply {ok, ms} or {ok: False, error}."""
+    if GARMI is None:
+        return Reply(ok=False, error="no GARMI world: garmi_start(...) first")
+    t0 = time.time()
+    try:
+        world, robot = GARMI["world"], GARMI["robot"]
+        here, cram_held = set(held_here or []), set(_garmi_held(world, robot))
+        # (all of it the world's state: no world.modify_world, some 70 ms each; but an object to go back under
+        # its parent, let go of by CRAM's hand: _garmi_reset, which moves it, as garmi_act does)
+        for j, q in (env_joints or {}).items():
+            try:
+                world.state[world.get_connection_by_name(j).raw_dof.id].position = -float(q) if j in TURNED else float(q)
+            except Exception:
+                continue  # (not CRAM's, or no joint of one degree of freedom)
+        levels = getattr(world, "_lobby_levels", {})
+        for n in GARMI["objects"]:
+            if n not in (poses or {}) or (n in here) != (n in cram_held) or n in cram_held and held_pose != "lobby":
+                continue  # (held on one side only: CRAM's hand, the lobby's not yet, a plan playing; or the other way, as garmi_act leaves it)
+            body = world.get_body_by_name(n)
+            parent_name = GARMI["parents"].get(n)
+            parent = world.get_body_by_name(parent_name) if parent_name else world.root
+            M = _object_pose(poses[n], levels.get(n))
+            if obj_tol and n not in cram_held and np.linalg.norm(M[:3, 3] - body.global_pose.to_np()[:3, 3]) < obj_tol:
+                continue  # (as CRAM has it: _garmi_reset's obj_tol)
+            if n not in cram_held and body.parent_connection.parent is not parent:
+                _garmi_reset(world, [n], poses, None)
+                continue
+            body.parent_connection.origin = HomogeneousTransformationMatrix(data=M, reference_frame=world.root)
+        if base is not None:
+            robot.root.parent_connection.origin = _tf(*[float(v) for v in base[:2]], 0, float(base[2]))
+        for j, q in (joints or {}).items():
+            if "finger" in j:
+                continue
+            try:
+                world.state[world.get_connection_by_name(j).raw_dof.id].position = float(q)
+            except Exception:
+                continue
+        _garmi_passive_sync(world, passive_state)  # (its notify_state_change: all of it at once)
+        return Reply(ok=True, ms=round(1000 * (time.time() - t0)))
+    except Exception as e:
+        return _failed(e)
+
+
 def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=1, drive_base=True,
-              reset=None, env_joints=None, sync="tolerant", held_here=None):
+              reset=None, env_joints=None, sync="tolerant", held_here=None, passive_state=None, held_pose="lobby", obj_tol=0.0):
     """One step of the GARMI demo, planned from the lobby's state now (GARMI's `base` [x,
     y, yaw] and `joints`, the objects' `poses` {name: pose}: those lying free; what CRAM
-    holds, or has in a drawer, stays as CRAM has it): "park" (both arms), "pick" (`obj`:
+    holds, or has in a drawer, stays as CRAM has it): "park" (both arms), "open" (`obj`: a
+    drawer's body, its Drawer's handle grasped and pulled: MoveAndOpenAction by the grasps
+    closest to where GARMI stands), "pick" (`obj`:
     MoveAndPickUpAction by the grasps closest to where GARMI stands, a drawer it lies in
     opened first) or "place" (`obj`, held, at `target` [x, y, z]: TransportAction's
     MoveAndPlaceAction, carried there upright). Returns garmi_transport's Reply (a step
@@ -2065,7 +2204,9 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
     before every step: the base and every joint (no SYNC_TOL), the drawers (`env_joints`),
     every object not in a hand here (not in `held_here`) where the lobby has it, out of
     CRAM's hands, and those CRAM holds and a hand here does too, in the hand as here
-    (_garmi_sync_held; synced.held); `reset` not used."""
+    (_garmi_sync_held; synced.held); `reset` not used. passive_state: the robots CRAM
+    does not control where the lobby has them (_garmi_passive_sync; synced.passive: how
+    many of their joints were taken), whatever sync. held_pose, obj_tol: _garmi_sync_full's (sync "full")."""
     from coraplex.robot_plans.actions.composite.transporting import MoveAndPickUpAction, TransportAction
     if GARMI is None:
         return Reply(ok=False, error="no GARMI world: garmi_start(...) first")
@@ -2073,11 +2214,7 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
     try:
         world, robot, kinds = GARMI["world"], GARMI["robot"], GARMI["kinds"]
         if sync == "full":
-            here = set(held_here or [])
-            reset_ = _garmi_reset(world, [n for n in GARMI["objects"] if n not in here], poses, env_joints)
-            synced = _garmi_sync(world, robot, base, joints, poses, (0.0, 0.0, 0.0))
-            synced["held"] = _garmi_sync_held(world, [n for n in _garmi_held(world, robot) if n in here], poses)
-            synced["held"]["not_cram"] = sorted(here - set(_garmi_held(world, robot)))  # (in a hand here, not CRAM's)
+            synced, reset_ = _garmi_sync_full(world, robot, base, joints, poses, env_joints, held_here, held_pose, obj_tol), None
         elif sync == "tolerant":
             reset_ = _garmi_reset(world, reset, poses, env_joints) if (reset or env_joints) else None
             synced = _garmi_sync(world, robot, base, joints, poses, SYNC_TOL)
@@ -2085,6 +2222,8 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
             raise ValueError(f"no sync {sync!r} (tolerant, full)")
         if reset_:
             synced["reset"] = reset_
+        if passive_state:
+            synced["passive"] = _garmi_passive_sync(world, passive_state)
         right = robot.get_right_arm_if_specified()
 
         def thing():
@@ -2094,12 +2233,17 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
         def nodes(context):
             if action == "park":
                 return [ParkArmsAction(arms=robot.all_arms)]
+            if action == "open":
+                from coraplex.robot_plans.plan_transformations import MoveAndOpenAction
+                from semantic_digital_twin.semantic_annotations.semantic_annotations import Drawer
+                [drawer] = [d for d in world.get_semantic_annotations_by_type(Drawer) if d.root.name.name == obj]
+                return [MoveAndOpenAction.from_handle_by_closest_grasps(drawer.handle, right, context)]
             if action == "pick":
                 return [MoveAndPickUpAction.from_graspable_by_closest_grasps(graspable=thing(), arm=right, context=context)]
             if action == "place":
                 goal = Pose(position=Point3(*[float(v) for v in target], reference_frame=world.root), reference_frame=world.root)
                 return [TransportAction.from_graspable_by_closest_grasps(thing(), goal, right, context).place]
-            raise ValueError(f"no action {action} (park, pick, place)")
+            raise ValueError(f"no action {action} (park, open, pick, place)")
         out = _garmi_run(world, robot, nodes, GARMI["objects"], collision_avoidance, stride, drive_base)
         out.update(held=_garmi_held(world, robot), synced=synced, secs=round(time.time() - t0, 2))
         return out
