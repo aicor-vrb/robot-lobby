@@ -2058,9 +2058,10 @@ def _garmi_reset(world, names, poses, env_joints, obj_tol=0.0):
     """Before a step tried again: the objects `names` back where the lobby has them
     (`poses`), let go of by CRAM's hands, under the parent garmi_start gave them (the
     world, a drawer); the apartment's joints `env_joints` {name: lobby's position} (a
-    drawer as open as the lobby's). obj_tol (m): an object no CRAM hand holds left where
-    CRAM has it if the lobby's is this near (one just put down: the lobby's, some mm off,
-    may put CRAM's fingers, still at it, into it). Returns what was reset: {objects, joints}."""
+    drawer as open as the lobby's). obj_tol (m): an object CRAM has put down (under the
+    world, its first parent another: a drawer) left where CRAM has it if the lobby's is this
+    near (the lobby's, some mm off, may put CRAM's fingers, still at it, into it; one where it
+    lay at first is always the lobby's: a pick plans with it to the mm). Returns what was reset: {objects, joints}."""
     out = {"objects": [], "joints": 0}
     with world.modify_world():
         for j, q in (env_joints or {}).items():
@@ -2076,11 +2077,11 @@ def _garmi_reset(world, names, poses, env_joints, obj_tol=0.0):
             continue
         body = world.get_body_by_name(name)
         M = _object_pose(poses[name], getattr(world, "_lobby_levels", {}).get(name))
-        if obj_tol and name not in _garmi_held(world, GARMI["robot"]) \
-                and np.linalg.norm(M[:3, 3] - body.global_pose.to_np()[:3, 3]) < obj_tol:
-            continue
         parent_name = GARMI["parents"].get(name)
         parent = world.get_body_by_name(parent_name) if parent_name else world.root
+        if obj_tol and body.parent_connection.parent is world.root and parent is not world.root \
+                and np.linalg.norm(M[:3, 3] - body.global_pose.to_np()[:3, 3]) < obj_tol:
+            continue  # (put down by CRAM, off where it lay at first: as CRAM has it)
         if body.parent_connection.parent is not parent:
             world.move_branch(body, parent)
         with world.modify_world():
@@ -2165,7 +2166,8 @@ def garmi_sync(base, joints, poses=None, env_joints=None, held_here=None, passiv
             parent_name = GARMI["parents"].get(n)
             parent = world.get_body_by_name(parent_name) if parent_name else world.root
             M = _object_pose(poses[n], levels.get(n))
-            if obj_tol and n not in cram_held and np.linalg.norm(M[:3, 3] - body.global_pose.to_np()[:3, 3]) < obj_tol:
+            if obj_tol and n not in cram_held and body.parent_connection.parent is world.root and parent is not world.root \
+                    and np.linalg.norm(M[:3, 3] - body.global_pose.to_np()[:3, 3]) < obj_tol:
                 continue  # (as CRAM has it: _garmi_reset's obj_tol)
             if n not in cram_held and body.parent_connection.parent is not parent:
                 _garmi_reset(world, [n], poses, None)
@@ -2187,7 +2189,8 @@ def garmi_sync(base, joints, poses=None, env_joints=None, held_here=None, passiv
 
 
 def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision_avoidance=True, stride=1, drive_base=True,
-              reset=None, env_joints=None, sync="tolerant", held_here=None, passive_state=None, held_pose="lobby", obj_tol=0.0):
+              reset=None, env_joints=None, sync="tolerant", held_here=None, passive_state=None, held_pose="lobby", obj_tol=0.0,
+              place_above=None, place_yaw=None):
     """One step of the GARMI demo, planned from the lobby's state now (GARMI's `base` [x,
     y, yaw] and `joints`, the objects' `poses` {name: pose}: those lying free; what CRAM
     holds, or has in a drawer, stays as CRAM has it): "park" (both arms), "open" (`obj`: a
@@ -2206,7 +2209,13 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
     CRAM's hands, and those CRAM holds and a hand here does too, in the hand as here
     (_garmi_sync_held; synced.held); `reset` not used. passive_state: the robots CRAM
     does not control where the lobby has them (_garmi_passive_sync; synced.passive: how
-    many of their joints were taken), whatever sync. held_pose, obj_tol: _garmi_sync_full's (sync "full")."""
+    many of their joints were taken), whatever sync. held_pose, obj_tol: _garmi_sync_full's (sync "full").
+    place_above (m): a place's pre-place, the TCP this far over where it lets go (PlaceAction's
+    retreat_distance: coraplex's 0.1 when None), from where it comes straight down.
+    place_yaw: how the object is turned put down (about the vertical, upright): None, as
+    the world (yaw 0, wherever the hand then is on it); a number, that yaw; "as_held", as it
+    is held now relative to the robot, the robot facing the target (from where it stands
+    now): the hand on the object's side towards the robot, not reaching round it."""
     from coraplex.robot_plans.actions.composite.transporting import MoveAndPickUpAction, TransportAction
     if GARMI is None:
         return Reply(ok=False, error="no GARMI world: garmi_start(...) first")
@@ -2241,8 +2250,24 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
             if action == "pick":
                 return [MoveAndPickUpAction.from_graspable_by_closest_grasps(graspable=thing(), arm=right, context=context)]
             if action == "place":
-                goal = Pose(position=Point3(*[float(v) for v in target], reference_frame=world.root), reference_frame=world.root)
-                return [TransportAction.from_graspable_by_closest_grasps(thing(), goal, right, context).place]
+                import coraplex.robot_plans.actions.composite.transporting as T
+                x, y, z = [float(v) for v in target[:3]]
+                yaw = place_yaw
+                if place_yaw == "as_held":
+                    B, R = world.get_body_by_name(obj).global_pose.to_np(), robot.root.global_pose.to_np()
+                    xa = B[:3, 0] if abs(B[2, 0]) < 0.9 else B[:3, 1]  # (its x axis across, or its y: as _object_pose)
+                    held = math.atan2(xa[1], xa[0]) - (0 if abs(B[2, 0]) < 0.9 else math.pi / 2)
+                    yaw = held - math.atan2(R[1, 0], R[0, 0]) + math.atan2(y - R[1, 3], x - R[0, 3])
+                goal = (Pose.from_xyz_rpy(x=x, y=y, z=z, yaw=float(yaw), reference_frame=world.root) if yaw is not None
+                        else Pose(position=Point3(x, y, z, reference_frame=world.root), reference_frame=world.root))
+                # (TransportAction.from_graspable_by_closest_grasps's place, its PlaceAction's retreat_distance place_above)
+                return [T.a(T.MoveAndPlaceAction)(
+                    carry=T.a(T.CarryAction)(navigate=T.a(T.NavigateAction)(target_location=T.variable(
+                        Pose, domain=T.ReachabilityLocation(target_pose=goal, arm=right, context=context)))),
+                    face_and_look_at=T.a(T.FaceAndLookAtAction)(face_at=T.a(T.FaceAtAction)(target=goal),
+                                                                look_at=T.a(T.LookAtAction)(target=goal)),
+                    place=T.a(T.PlaceAction)(object_designator=thing(), target_location=goal,
+                                             **({} if place_above is None else {"retreat_distance": float(place_above)})))]
             raise ValueError(f"no action {action} (park, open, pick, place)")
         out = _garmi_run(world, robot, nodes, GARMI["objects"], collision_avoidance, stride, drive_base)
         out.update(held=_garmi_held(world, robot), synced=synced, secs=round(time.time() - t0, 2))

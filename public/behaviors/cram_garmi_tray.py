@@ -9,8 +9,10 @@
 # tray (WaitForTray: off the table, within TRAY_NEAR of GARMI's base, still for
 # TRAY_STILL s: the G1, teleoperated, holds it there), then puts the bowl on it
 # (CRAM's place, its target the tray's middle as the lobby has it then, the bowl
-# on its floor; GARMI driving up to it, the G1 and the tray kept clear of), parks,
-# and checks it lies on the tray (OnTray), again if not.
+# on its floor, turned as it is held, GARMI facing the tray: its hand on the bowl's
+# side towards GARMI, not reaching round to the tray's far side; GARMI driving up
+# to it, the G1 and the tray kept clear of), parks, and checks it lies on the tray
+# (OnTray), again if not.
 #
 # Up to the bowl in its hand: CRAM plans each step from the
 # lobby's state of that moment (lobby_cram.garmi_act, all of it taken: GARMI's
@@ -91,6 +93,8 @@ TRAY_STILL = 1.0             # s (simulated): and still this long (moving less t
 TRAY_REST = 0.003            # m
 TRAY_FLOOR = 0.012           # m: the tray's floor over its body's origin (its board's top)
 BOWL_ORIGIN = 0.0325         # m: the bowl's free body over its bottom
+PLACE_ABOVE = 0.2            # m: the place's pre-place, GARMI's TCP this far over where it lets the bowl go (clear of the
+                             # tray's 11 cm end boards and the G1's hands), coming straight down from there (coraplex's: 0.1)
 ON_TRAY = (0.15, 0.09, 0.03)  # m: the bowl on the tray, its middle this near the tray's (along its x, its y) and its bottom
                              # this near the tray's floor
 OBJ_TOL = 0.015              # m: an object no hand holds left where CRAM has it if the lobby's is this near (the bowl just
@@ -175,13 +179,13 @@ def sync_args():
                                                                                      # its grasp has it; OBJ_TOL)
 
 
-def act_cell(action, obj=None, target=None):
+def act_cell(action, obj=None, target=None, **extra):
     """A step for CRAM (lobby_cram.garmi_act), from all of the lobby's state now; target:
     a place's [x, y, z] (the object's free body's), or a function returning it."""
     base, q, poses, kw = sync_args()
     target = target() if callable(target) else target
     return lobby.cram_call("garmi_act", action, base, q, poses, obj=obj, target=target and [float(v) for v in target],
-                           sync="full", **kw)
+                           sync="full", **kw, **extra)
 
 
 def tray_frame():
@@ -269,7 +273,7 @@ class LiveSync(py_trees.behaviour.Behaviour):
     """CRAM's world kept to the lobby's state between the steps and while they play
     (lobby_cram.garmi_sync, every LIVE_SYNC s at most: a cell once the last one's reply is
     in; none while CRAM plans, its own cell first): the cramera viewer following the lobby.
-    Always RUNNING (beside the steps, in a Parallel that ends with them)."""
+    Always RUNNING, beside the steps and after them, until the tree is stopped."""
 
     def initialise(self):
         self.job, self.t, self.n, self.t0, self.ms = None, 0.0, 0, _clock.monotonic(), 0
@@ -509,11 +513,11 @@ class Held(py_trees.behaviour.Behaviour):
         return Status.SUCCESS if held else Status.FAILURE
 
 
-def step(action, obj=None, target=None):
+def step(action, obj=None, target=None, **extra):
     """A step: CRAM plans it from the lobby's state now (target: act_cell's), the lobby
     plays it back."""
     name = f"{action} {'the drawer' if obj == DRAWER_BODY else obj}" if obj else action
-    p = Plan(f"{name}: plan", lambda: act_cell(action, obj, target))
+    p = Plan(f"{name}: plan", lambda: act_cell(action, obj, target, **extra))
     return py_trees.composites.Sequence(name, memory=True, children=[p, Execute(f"{name}: execute", p)])
 
 
@@ -546,7 +550,7 @@ def onto_tray(obj):
             py_trees.composites.Selector(f"{obj} put down", memory=True, children=[
                 py_trees.decorators.Inverter(f"{obj} not held?", Held(obj)),  # (put down already: parked, checked again)
                 py_trees.composites.Sequence(f"wait for the tray, place {obj}", memory=True, children=[
-                    WaitForTray("wait for the tray (the G1's)"), step("place", obj, on_tray)])]),
+                    WaitForTray("wait for the tray (the G1's)"), step("place", obj, on_tray, place_above=PLACE_ABOVE, place_yaw="as_held")])]),
             step("park"), OnTray(f"place {obj}: check")]), TRIES)
 
 
@@ -562,7 +566,9 @@ root = py_trees.composites.Sequence("GARMI (CRAM) and G1 (teleoperated): the bow
     Ready("Ready"),
     lobby.Wait(1.0),  # (the bowl and the tray settled)
     lobby.CramRun("CRAM's world", start_cell, on_result=world_built),
-    py_trees.composites.Parallel("GARMI's steps, CRAM's world following the lobby",
-                                 policy=py_trees.common.ParallelPolicy.SuccessOnSelected([steps]),
-                                 children=[steps, *([LiveSync("CRAM's world follows the lobby")] if LIVE_SYNC else [])]),
+    # (the sync goes on after GARMI's steps are done, until the tree is stopped: the
+    # Parallel stays RUNNING, the steps' SUCCESS kept, not ticked again)
+    py_trees.composites.Parallel("GARMI's steps, CRAM world sync",
+                                 policy=py_trees.common.ParallelPolicy.SuccessOnAll(synchronise=True),
+                                 children=[steps, *([LiveSync("CRAM world sync")] if LIVE_SYNC else [])]),
 ])
