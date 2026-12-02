@@ -368,6 +368,7 @@ export class BehaviorPanel {
     rows.forEach((x, i) => {
       this.rows[i].row.dataset.status = x.status;
       this.rows[i].info.textContent = x.info;
+      this.rows[i].row.title = x.info || x.title;  // (the whole of it: the row cuts it short)
     });
     const running = r?.status === RUNNING;
     this.stopButton.disabled = !running;

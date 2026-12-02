@@ -53,6 +53,25 @@
       4
     ]
   },
+  "aicor/garmi_planar/garmi_planar.xml": {
+    "kind": "planar",
+    "planar": {
+      "x": "base_x",
+      "y": "base_y",
+      "yaw": "base_yaw"
+    },
+    "drive": {
+      "forward": 0.5,
+      "back": 0.5,
+      "side": 0.3,
+      "turn": 0.8
+    },
+    "accel": [
+      1,
+      1,
+      2
+    ]
+  },
   "mujoco_menagerie/hello_robot_stretch_3/stretch.xml": {
     "kind": "wheels",
     "base": "",
