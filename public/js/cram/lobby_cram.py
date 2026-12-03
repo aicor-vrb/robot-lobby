@@ -708,6 +708,39 @@ def live_stop():
 garmi_live_stop = live_stop  # (its earlier name)
 
 
+def live_save(name, task=None, robot=None, environment=None):
+    """The live recording so far ended and saved as the scene bundle `name` (in the
+    session's local scenes, ~/.cramera/scenes: the cramera viewer lists it), as the
+    viewer's Save does, but here in the kernel (the publisher's own calls: no HTTP, so
+    none of the viewer's checks of where a page is). A taken name gets _2, _3, …;
+    `name` is cut to the letters, digits, _ and - a bundle's name may have. The world
+    goes on being served: a new recording begins with its next change. task, robot,
+    environment: the labels saved with it (None: the recorded ones, no task). Returns
+    Reply {ok, scene, frames} or {ok False, error}."""
+    import re
+    from cramera_bridge.exceptions import SceneNameTaken
+    from cramera_protocol.live_messages import RecordingSaveRequest, RecordingState
+    pub = getattr(LIVE, "publisher", None)
+    if pub is None:
+        return Reply(ok=False, error="no live recording: CRAM's world is not served (live off, or it failed: "
+                                     f"{LIVE_ERROR})")
+    status = pub.recording_status()
+    frames = status.frame_count
+    if status.state is not RecordingState.FINALIZED:
+        if status.state is not RecordingState.RECORDING or not frames:
+            return Reply(ok=False, error=f"nothing recorded ({status.state.value}, {frames} frames)")
+        status = pub.finish_recording()
+    base = re.sub(r"[^A-Za-z0-9_-]", "_", str(name))[:58] or "recording"
+    for k in range(1, 100):
+        scene = base if k == 1 else f"{base}_{k}"
+        try:
+            run = pub.save_recording(RecordingSaveRequest(name=scene, task=task, robot=robot, environment=environment))
+            return Reply(ok=True, scene=run.scene, frames=status.frame_count)
+        except SceneNameTaken:
+            continue
+    return Reply(ok=False, error=f"every name {base}, {base}_2 … {base}_99 taken")
+
+
 def _live_serve(world, wanted=None):
     """`world` served to the cramera viewer as it changes (cramera-bridge's
     LiveVisualization, at 127.0.0.1:8765 in the session: its page /cramera/?live=
@@ -972,14 +1005,17 @@ def _renamed(S, tag):
             "fingers": [[a, r(b), j] for a, b, j in S["fingers"]]}
 
 
-def _passive_xml(path, tmp):
+def _passive_xml(path, tmp, prefix=""):
     """A robot CRAM does not control (`path`: its MJCF), as CRAM's world takes it in (a
     copy in `tmp`, the lobby's unchanged): the joints of its root bodies a free joint
     instead (a planar base's x, y and yaw: CRAM's MJCF reader takes several joints in one
     body for one; Scene.sync puts the base where the lobby's joints have it; a free joint, a
     walking robot's, kept, named <root>_pose: its pose set as a whole), its actuators and
-    keyframes taken out. Returns the copy's path and the joints taken out, {root body: [(name,
-    type, axis)]} (a free one's: [])."""
+    keyframes taken out; `prefix` before each of its bodies' names (and where they are named:
+    excludes, welds, cameras), so two robots' bodies of one name (TIAGo's and GARMI's base_link)
+    are two in CRAM's world (its joints keep theirs: the lobby's state is taken by them).
+    Returns the copy's path and the joints taken out, {root body: [(name, type, axis)]} (a
+    free one's: [])."""
     import xml.etree.ElementTree as ET
     tree = ET.parse(path)
     top = tree.getroot()
@@ -988,6 +1024,12 @@ def _passive_xml(path, tmp):
         for k in ("meshdir", "texturedir", "assetdir"):
             if c.get(k) is not None:
                 c.set(k, os.path.normpath(os.path.join(here, c.get(k))))
+    if prefix:
+        names = {b.get("name") for b in top.iter("body") if b.get("name")}
+        for e in top.iter():
+            for k in ("name", "body1", "body2", "body", "targetbody"):
+                if e.get(k) in names and (k != "name" or e.tag == "body"):
+                    e.set(k, prefix + e.get(k))
     gone = {}
     for b in top.find("worldbody").findall("body"):
         for j in [j for j in b if j.tag in ("joint", "freejoint")]:
@@ -1819,7 +1861,8 @@ def garmi_world(base, joints, objects, env, drive=(0.1, 0.1), robot=None, passiv
             spec.spawn(world, parent=p)
     world._lobby_passive = {}
     for n, (model, *at) in (passive or {}).items():
-        path, gone = _passive_xml(ASSETS + model.removeprefix("mjcf_assets/"), tempfile.mkdtemp(prefix="lobby_passive_"))
+        path, gone = _passive_xml(ASSETS + model.removeprefix("mjcf_assets/"), tempfile.mkdtemp(prefix="lobby_passive_"),
+                                  prefix=f"{n}_")  # (its bodies' names its own: no clash with GARMI's or another's)
         pw = MJCFParser.from_file(path).create_world()
         [root_name] = list(gone) if gone else [next(b for b in pw.bodies if b is not pw.root).name.name]
         world.merge_world_at_pose(pw, _tf(*[float(v) for v in at]))

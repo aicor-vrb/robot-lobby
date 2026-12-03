@@ -1,6 +1,8 @@
 # CRAM plans for GARMI, a person teleoperates a G1 (in VR): in an L-shaped kitchen, a
 # coraplex bowl lies in the top drawer of the drawer stack at its long side's right end; a
-# wooden tray with a hand hole in each end lies on a white table some way off.
+# wooden tray with a hand hole in each end lies on a white table some way off. At the
+# table's other sides stand AICOR's TIAGo and a Spot with its arm, teleoperated (in VR) too
+# (TELEOP): CRAM's world has them where the lobby has them, as the G1, GARMI keeping clear.
 # The person, as the G1 (Dex3 hands: two fingers in each hole), lifts the tray
 # off the table and carries it to the kitchen, beside GARMI; GARMI, by CRAM,
 # opens the drawer, takes the bowl out and puts it on the tray the G1 holds.
@@ -49,6 +51,9 @@ BOWL = "mjcf_assets/objects/aicor/coraplex_bowl/coraplex_bowl.xml"  # (14 cm acr
 GARMI = "mjcf_assets/robots/aicor/garmi_planar/garmi_planar.xml"  # (its base on planar joints: no wheel slip; two FR3 arms)
 G1 = "unitree_g1_with_hands"  # (menagerie's, Dex3 hands)
 G1_MODEL = "mjcf_assets/robots/mujoco_menagerie/unitree_g1/g1_with_hands.xml"  # (its file, for CRAM)
+TIAGO = "mjcf_assets/robots/aicor/tiago/tiago.xml"  # (AICOR's TIAGo, its base planar; teleoperated in VR)
+SPOT = "mjcf_assets/robots/mujoco_menagerie/boston_dynamics_spot/spot_arm.xml"  # (Spot with its arm, its body on a free joint;
+                             # teleoperated in VR)
 TOP = 0.725                  # the white table's top (m)
 
 KITCHEN = (0.0, 0.0, 0.0)    # the kitchen: x, y, yaw (its front, the drawers' fronts, towards its -y)
@@ -67,11 +72,20 @@ TABLE_AT = (0, -5, 0.0)          # the white table, some 4 m from GARMI
 TRAY_AT = (TABLE_AT[0], TABLE_AT[1] + 0.24, math.pi / 2)  # on the table, turned: its handles along x (the G1's left and
                                                           # right), its -x side (where GARMI comes from) at -y
 G1_AT = (TABLE_AT[0], TABLE_AT[1] + 0.85, -math.pi / 2)  # before the table's +y edge, facing it (-y)
+TIAGO_AT = (TABLE_AT[0] - 1, TABLE_AT[1], 0.0)  # before the table's -x edge, facing it (+x)
+SPOT_AT = (TABLE_AT[0] + 1.1, TABLE_AT[1], math.pi)  # before its +x edge, facing it (-x; its body some 1.1 m long)
+# the robots people teleoperate (in VR), CRAM's GARMI keeping clear of them: the lobby's name, model, (CRAM's) file,
+# the body CRAM's world puts where the lobby has it (its root), where it stands
+TELEOP = (("g1", G1, G1_MODEL, "pelvis", G1_AT),
+          ("tiago", TIAGO, TIAGO, "base_footprint", TIAGO_AT),
+          ("spot", SPOT, SPOT, "body", SPOT_AT))
 NOSLIP = 10                  # the noslip post-pass's iterations (a held thing slips less)
 TIMESTEP = 0.005             # s: the physics' step
 CONE = "pyramidal"           # the friction cone
 SYNC = 60                    # a server's world: its states a second
 LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
+SAVE_AS = "garmi_tray"       # the live recording saved as this scene (and the time: garmi_tray_1203_1542) once GARMI's last step
+                             # is done (lobby_cram.live_save; None: not saved); the cramera viewer lists it
 DRAWER_BODY = DRAWER.removesuffix("_joint")  # (CRAM's body of the drawer: what the bowl lies in)
 OBJECTS = ("bowl", "tray")   # what CRAM's world has of the lobby's objects (the tray: no semantic annotation, kept clear of)
 SPEED = 1.0                  # CRAM's time per simulated s here
@@ -107,7 +121,7 @@ OBJ_TOL = 0.015              # m: an object no hand holds left where CRAM has it
 CHECK_WAIT = 3.0             # s (simulated): the tree waits this long after each check (its log seen)
 HANDS = ("left_fr3_hand", "right_fr3_hand")
 GRIPPING = (0.0005, 0.036)   # m: a hand's finger this far out, closed on something (0: closed on nothing, 0.04: open)
-plan = {}                    # the lobby's names: "kitchen", "table", "tray", "bowl", "garmi", "g1"
+plan = {}                    # the lobby's names: "kitchen", "table", "tray", "bowl", "garmi", "g1", "tiago", "spot"
 state = {}                   # "held": the objects CRAM's GARMI holds after the last plan, "lay": where each lay at first
 
 
@@ -125,7 +139,7 @@ def things():
             (TRAY, *TRAY_AT, TOP),
             (BOWL, bx, by, KITCHEN[2], DRAWER_FLOOR + 0.002),
             (GARMI, *GARMI_AT, 0.0),
-            (G1, *G1_AT, 0.0)]
+            *[(model, *at, 0.0) for _, model, _, _, at in TELEOP]]
 
 
 def obj_pose(name):
@@ -138,10 +152,15 @@ def joints(of, bodies=None):
             for j in bd.get("joints", []) if isinstance(j.get("qpos"), (int, float))}  # (1-DoF joints)
 
 
-def g1_state():
-    """The G1 as the lobby has it, for CRAM (it does not control it): its pelvis's pose and its joints."""
-    b = lobby.body(f"{plan['g1']}/pelvis")
-    return {"g1": {"pose": [b["x"], b["y"], b["z"], *b["quat"]], "joints": joints("g1")}}
+def teleop_state():
+    """The teleoperated robots as the lobby has them, for CRAM (it does not control them): each
+    one's root body's pose and its joints."""
+    out = {}
+    for n, _, _, root, _ in TELEOP:
+        b = lobby.body(f"{plan[n]}/{root}")
+        if b:
+            out[n] = {"pose": [b["x"], b["y"], b["z"], *b["quat"]], "joints": joints(n)}
+    return out
 
 
 def start_cell():
@@ -151,7 +170,7 @@ def start_cell():
         "garmi_start", [p["x"], p["y"], p["yaw"]], joints("garmi"),
         {"bowl": [BOWL, obj_pose("bowl"), DRAWER_BODY], "tray": [TRAY, obj_pose("tray"), None]},
         [[KITCHEN_MODEL, KITCHEN[0], KITCHEN[1], 0.0, KITCHEN[2]], [TABLE, t["x"], t["y"], 0.0, t["yaw"]]],
-        robot=GARMI, live=LIVE, passive={"g1": [G1_MODEL, *G1_AT[:2], 0.0, G1_AT[2]]}, passive_state=g1_state(),
+        robot=GARMI, live=LIVE, passive={n: [f, *at[:2], 0.0, at[2]] for n, _, f, _, at in TELEOP}, passive_state=teleop_state(),
         env_joints=joints("kitchen"))
 
 
@@ -180,7 +199,7 @@ def sync_args():
     p = lobby.pose(plan["garmi"])
     return ([p["x"], p["y"], p["yaw"]], joints("garmi"), {n: obj_pose(n) for n in OBJECTS},
             {"env_joints": joints("kitchen"), "held_here": [n for n in OBJECTS if n != "tray" and in_hand(n)],
-             "passive_state": g1_state(), "held_pose": "cram", "obj_tol": OBJ_TOL})  # (what both hold, in CRAM's hand as
+             "passive_state": teleop_state(), "held_pose": "cram", "obj_tol": OBJ_TOL})  # (what both hold, in CRAM's hand as
                                                                                      # its grasp has it; OBJ_TOL)
 
 
@@ -206,6 +225,17 @@ def on_tray():
     return x, y, floor + BOWL_ORIGIN
 
 
+def save_cell():
+    """The live recording saved as a scene (lobby_cram.live_save), named SAVE_AS and the time."""
+    return lobby.cram_call("live_save", f"{SAVE_AS}_{_clock.strftime('%m%d_%H%M')}",
+                           task="GARMI takes the bowl out of the drawer and puts it on the tray the G1 holds")
+
+
+def saved(r):
+    v = r.get("value") or {}
+    print(f"the recording saved as the scene {v.get('scene')} ({v.get('frames')} frames)")
+
+
 def world_built(r):
     v = r.get("value") or {}
     print(f"CRAM's world: {v.get('secs')} s; drawers {v.get('drawers')}; CRAM does not control {v.get('passive')}")
@@ -214,10 +244,10 @@ def world_built(r):
 class Ready(py_trees.behaviour.Behaviour):
     """Notes the names, sets noslip, the cone and the timestep (a server's world:
     the sync rate too, for everyone there), switches GARMI's IK off (its joints are
-    CRAM's) and its base controller off (Execute sets its base's joints' targets). The G1's controllers are left as they are (the person's, in VR)."""
+    CRAM's) and its base controller off (Execute sets its base's joints' targets). The teleoperated robots' (G1, TIAGo, Spot) controllers are left as they are (the people's, in VR)."""
 
     def update(self):
-        plan.update(zip(("kitchen", "table", "tray", "bowl", "garmi", "g1"), spawn.names))
+        plan.update(zip(("kitchen", "table", "tray", "bowl", "garmi", *(t[0] for t in TELEOP)), spawn.names))
         ph = lobby.physics()
         want = dict(noslip_iterations=NOSLIP, cone=CONE, timestep=TIMESTEP, **({"stateHz": SYNC} if lobby.networked() else {}))
         if any(ph.get(k) != v if isinstance(v, str) else abs((ph.get(k) or 0) - v) > 1e-9 for k, v in want.items()):
@@ -333,7 +363,7 @@ class Execute(py_trees.behaviour.Behaviour):
         n, dt = len(self.t["ctrl"]), self.t["dt"]
         sy = self.t.get("synced") or {}
         print(f"{self.name}: {n} steps of {dt} s ({n * dt:.0f} s); the lobby's state taken: base {sy.get('base')}, "
-              f"{sy.get('joints', 0)} joints, the G1's {sy.get('passive', 0)}")
+              f"{sy.get('joints', 0)} joints, the teleoperated robots' {sy.get('passive', 0)}")
 
     def base_targets(self, k):
         """CRAM's base pose of step k as the base's joints' targets."""
@@ -579,9 +609,12 @@ steps = py_trees.composites.Sequence("GARMI's steps", memory=True, children=[
     take_out("bowl"),  # (and takes the bowl out)
     onto_tray("bowl"),  # (and puts it on the tray the G1 holds)
     close_drawer(),     # (and shuts the drawer)
+    *([py_trees.decorators.FailureIsSuccess("save the recording (a failed save: its message, the sync kept on)",
+                                            lobby.CramRun("save the recording", save_cell, on_result=saved))]
+      if LIVE and SAVE_AS else []),
 ])
-spawn = lobby.Spawn("kitchen, table, tray, bowl, GARMI and G1", things)
-root = py_trees.composites.Sequence("GARMI (CRAM) and G1 (teleoperated): the bowl onto the tray", memory=True, children=[
+spawn = lobby.Spawn("kitchen, table, tray, bowl, GARMI, G1, TIAGo and Spot", things)
+root = py_trees.composites.Sequence("GARMI (CRAM); G1, TIAGo, Spot (teleoperated): the bowl onto the tray", memory=True, children=[
     spawn,
     lobby.Cram(restart=True),  # (a fresh CRAM kernel: what earlier runs built goes)
     Ready("Ready"),
