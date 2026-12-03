@@ -72,6 +72,7 @@ export class RosPanel {
     this.views = [];
     this.body.replaceChildren();
     this.renderWorld();
+    this.renderRealCamera();
     const robots = this.app.robots ?? [];
     this.body.append(el('div', { className: 'sub', textContent: 'Spawned' }));
     if (!robots.length) {
@@ -124,6 +125,47 @@ export class RosPanel {
     sim.onchange = () => { s.simTime = sim.checked; ros.save(); };
     this.body.append(this.field('Stamps', 'Message stamps in simulated time (with Clock: what use_sim_time nodes expect), else wall time',
       el('label', { className: 'inline' }, sim, el('span', { textContent: 'simulated time' }))));
+  }
+
+  // The real camera (realcam.js): its namespace, bridge and anchor, what
+  // has come of it, and its newest picture.
+  renderRealCamera() {
+    const rc = this.app.realCamera, s = rc.settings;
+    this.body.append(el('div', { className: 'sub', textContent: 'Real camera' }));
+    const text = (value, placeholder, set) => {
+      const t = el('input', { type: 'text', value, placeholder, spellcheck: false });
+      t.onchange = () => set(t.value.trim());
+      t.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') t.blur(); };
+      return t;
+    };
+    const on = el('input', { type: 'checkbox', checked: s.on });
+    on.onchange = () => rc.set({ on: on.checked });
+    this.body.append(this.field('Camera', 'A calibrated camera\'s namespace: its <ns>/image_raw/compressed, <ns>/camera_info and, on /tf_static, base_link -> its optical frame (bambot publishes these for a camera it has table-calibrated). For the Agent\'s real_image, locate and compare.',
+      on, text(s.camera, 'front', (v) => rc.set({ camera: v || 'front' }))));
+    this.body.append(this.field('Bridge', 'Where it comes from (empty: the default bridge above)', text(s.url, `default: ${this.ros.settings.url}`, (v) => rc.set({ url: v }))));
+    this.body.append(this.field('Anchor', 'The spawned robot standing for the real arm: base_link is its root body (empty: the first SO-101)', text(s.anchor, 'first SO-101', (v) => rc.set({ anchor: v }))));
+    const readout = el('div', { className: 'readout' }), img = el('img', { className: 'ros-realcam', alt: '' });
+    img.style.cssText = 'display:block; max-width:100%; margin-top:4px; border-radius:4px';
+    this.body.append(readout, img);
+    let shown = null;
+    this.views.push({ update: () => {
+      const st = rc.status(), g = st.geometry;
+      const lines = !st.on ? [] : [
+        `${st.bridge}`,
+        typeof st.picture === 'string' ? st.picture : `picture ${Array.isArray(st.picture.size) ? st.picture.size.join('×') : ''} · ${st.picture.age_s} s old`,
+        g ? `f ${g.fx} · camera at ${g.position.join(', ')} · table z ${g.table_z}` : '',
+        st.anchor, st.missing ? `missing: ${st.missing}` : '',
+      ].filter(Boolean);
+      const t = lines.join('\n');
+      if (readout.textContent !== t) readout.textContent = t;
+      readout.hidden = !t;
+      const f = st.on && rc.fresh ? rc.frame : null;
+      if (f !== shown) {
+        shown = f;
+        img.hidden = !f;
+        if (f) img.src = `data:${f.format};base64,${f.data}`;
+      }
+    } });
   }
 
   // One spawned thing: its switch and state; unfolded, its settings.

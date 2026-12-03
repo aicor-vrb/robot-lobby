@@ -63,6 +63,11 @@ The tools (`tools()` in `agent.js`):
 | `run_behavior_tree`, `behavior_tree_status`, `stop_behavior_tree` | a py_trees script in the Behavior panel (`window.bt`); its description carries the `lobby` module's docstring |
 | `set_physics` | the Physics panel's options |
 | `set_view`, `screenshot` | the main camera's orbit; a 640 px picture of the view, sent to the model as an image |
+| `real_camera` | the ROS panel's Real camera ([ros.md](ros.md)): its pictures, intrinsics, pose in the world, the table's height, the anchor robot, what is missing |
+| `real_image` | its newest picture (up to 1280 px a side), with a pixel grid labelled at the edges; `crop` enlarges a part (pixels stay the full picture's) |
+| `locate` | pixels of the real picture to world points: each pixel's ray met with the plane `height` over the real table (`realcam.js`) |
+| `compare` | the lobby rendered from the real camera's pose and intrinsics (`App.captureCamera`) over the real picture: each spawned thing's silhouette outlined in its own color and named (a segmentation pass), or the two blended, or the lobby alone |
+| `set_pose` | a spawned thing's footprint middle to x, y, its bottom to z, its heading to yaw (`lobby.place`: a free one at once, a fixed one by a rebuild) |
 
 `remove`, `clear_scene` and `reset_scene` ask in a dialog first while
 **Ask before removing or resetting** is on, and so do `lobby.remove`,
@@ -72,6 +77,17 @@ can do all the tools do but the view and the picture (and resume a pause:
 a paused tree is not ticked). **Stop** ends a turn (the tool
 running finishes or gives up; a `wait` stops at once); **New chat** forgets
 the conversation. A turn makes at most 40 requests.
+
+**Rebuilding the real table.** With a real camera on (the SO-101's table,
+calibrated by bambot), the prompt has the model see what is on the table
+(`real_image`), pick the closest library model for each thing, `locate` the
+middle of where it touches the table, `spawn` it there at the table's
+height and `set_pose` its footprint onto that point, then `compare` and
+correct until the outlines lie on the real things. The arm's own outline
+checks the calibration and the anchor: if it does not lie on the real arm,
+nothing else will. The model does not move the real arm for this unless
+asked. Pointing at pixels is what a model does well; metres come from the
+camera's geometry, not from its guesses.
 
 The model is not a controller: each request takes seconds, so it does not
 steer joints or speeds; it sets goals and skills, and for anything

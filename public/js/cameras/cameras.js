@@ -613,39 +613,67 @@ export class Cameras {
     return drawn;
   }
 
-  // One picture of the world, size x size, from a camera `aim(camera)`
-  // places (App.capture: the window's view, for a stage's thumbnail):
-  // rendered like a camera's frame, read at once. Its pixels (bottom row
-  // first), or null if Filament skipped the frame.
-  snapshot(size, aim) {
+  // One picture of the world, size x size (or size x height), from a camera
+  // `aim(camera)` places (App.capture: the window's view, for a stage's
+  // thumbnail; App.captureCamera: a real camera's view): rendered like a
+  // camera's frame, read at once. Its pixels (bottom row first), or null if
+  // Filament skipped the frame. With `aux` ('depth' or 'segmentation'):
+  // that pass instead, its bytes as a camera's (see the top; decode them
+  // with Cameras.decodeAux), the geoms' copies made for it and dropped
+  // again unless a camera uses them.
+  snapshot(size, aim, height = size, aux = null) {
     const { app } = this, F = Filament, gl = this.gl();
     const entity = F.EntityManager.get().create(), camera = app.engine.createCamera(entity), view = app.engine.createView();
     view.setCamera(camera);
     view.setScene(app.scene);
-    view.setVisibleLayers(0xff, 0x5);  // the world only (SCENE | HIDDEN)
-    view.setViewport([0, 0, size, size]);
-    app.viewQuality(view);
+    view.setViewport([0, 0, size, height]);
+    if (aux) {
+      view.setVisibleLayers(0xff, AUX[aux]);
+      view.setPostProcessingEnabled(false);
+      view.setAntiAliasing(F.View$AntiAliasing.NONE);
+      view.setMultiSampleAntiAliasingOptions({ enabled: false });
+      view.setAmbientOcclusionOptions({ enabled: false });
+      view.setScreenSpaceReflectionsOptions({ enabled: false });
+      view.setShadowingEnabled?.(false);
+    } else {
+      view.setVisibleLayers(0xff, 0x5);  // the world only (SCENE | HIDDEN)
+      app.viewQuality(view);
+    }
     aim(camera);
     const rb = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, size, size);
-    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, size, height);
     const fb = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    let depthRb = null;
+    if (aux) {  // (no post-processing: Filament draws straight into fb, which needs a depth buffer: see target)
+      depthRb = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, size, height);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
+    }
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
     app.offscreen = fb;  // as capture(c)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (aux) {
+      app.auxCameras(aux, +1);
+      app.syncAux();
+      app.scene.setSkybox(null);
+      app.renderer.setClearOptions({ clearColor: [0, 0, 0, 0], clear: true });
+    }
     const drawn = app.renderer.beginFrame(app.swapChain);
     if (drawn) {
       app.renderer.renderView(view);
       app.renderer.endFrame();
     }
     app.engine.execute();
+    if (aux) app.restoreSky();
     let pixels = null;
     if (drawn) {
-      pixels = new Uint8Array(4 * size * size);
+      pixels = new Uint8Array(4 * size * height);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
-      gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      gl.readPixels(0, 0, size, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     }
     app.offscreen = null;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -654,7 +682,22 @@ export class Cameras {
     F.EntityManager.get().destroy(entity);
     gl.deleteFramebuffer(fb);
     gl.deleteRenderbuffer(rb);
+    if (depthRb) gl.deleteRenderbuffer(depthRb);
+    if (aux) app.auxCameras(aux, -1);
     return pixels;
+  }
+
+  // An aux pass's bytes (bottom row first, w x h) as values, top row first:
+  // depth in metres (Float32Array, 0: nothing) or segment ids (Int32Array).
+  static decodeAux(pixels, w, h, aux) {
+    const v = aux === 'depth' ? new Float32Array(w * h) : new Int32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0, src = 4 * w * (h - 1 - y), dst = w * y; x < w; x++, src += 4, dst++) {
+        const n = pixels[src] + 256 * pixels[src + 1] + 65536 * pixels[src + 2];
+        v[dst] = aux === 'depth' ? n / 1e4 : n;
+      }
+    }
+    return v;
   }
 
   // Into its window: rows flipped (GL reads bottom up), opaque. Depth and

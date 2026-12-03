@@ -26,6 +26,7 @@ import { AxisGizmo } from './gizmo.js';
 import { TeleopPanel, TOUCH } from '../drive/teleop.js';
 import { Drive, locomotion } from '../drive/drive.js';
 import { RosWorld } from '../ros/robot.js';
+import { RealCamera } from '../ros/realcam.js';
 import { RosPanel } from '../ros/rospanel.js';
 import { bodyPose } from '../drive/goal.js';
 import { BaseController } from '../controllers/base/base.js';
@@ -821,6 +822,7 @@ class App {
     this.teleop = null;                // TeleopPanel, set by the page
     this.drive = new Drive(this);      // who drives each robot (drive.js)
     this.ros = new RosWorld(this);     // the world's ROS (ros/robot.js)
+    this.realCamera = new RealCamera(this);  // a real camera's pictures and pose (ros/realcam.js)
     this.rosPanel = null;              // RosPanel, set by the page
     this.stats = null;                 // stats.js meter, set by the page
     this.net = null;                   // NetClient in network mode (net.js): the server steps the world
@@ -2362,28 +2364,48 @@ class App {
   // without the viewer's markers), or null if none could be taken within
   // 2 s. Rendered after the next window frame (Cameras.snapshot).
   capture(size = 256) {
-    const shot = new Promise((resolve) => this.captures.push({ size, resolve, tries: 10 }));
+    const shot = new Promise((resolve) => this.captures.push({ width: size, height: size, resolve, tries: 10 }));
+    return Promise.race([shot, new Promise((resolve) => setTimeout(() => resolve(null), 2000))]).then((image) => image && new Promise((resolve) => {
+      const c = Object.assign(document.createElement('canvas'), { width: size, height: size });
+      c.getContext('2d').putImageData(image, 0, 0);
+      c.toBlob(resolve, 'image/jpeg', 0.85);
+    }));
+  }
+
+  // The world (without the viewer's markers) as a camera sees it: `width` x
+  // `height` px, from `matrix` (Filament's model matrix: column-major, the
+  // camera looking down its -z, y up) with `projection` (a column-major
+  // OpenGL projection, e.g. a real camera's intrinsics: realcam.js). An
+  // ImageData (top row first, opaque); with `aux` 'segmentation' or 'depth'
+  // that pass's values instead (Cameras.decodeAux: segment ids, metres);
+  // null if none within 2 s.
+  captureCamera({ width, height, matrix, projection, near = 0.01, far = this.viewFar, aux = null }) {
+    const aim = (camera) => {
+      camera.setModelMatrix(matrix);
+      camera.setCustomProjection(projection, near, far);
+    };
+    const shot = new Promise((resolve) => this.captures.push({ width, height, aim, aux, resolve, tries: 10 }));
     return Promise.race([shot, new Promise((resolve) => setTimeout(() => resolve(null), 2000))]);
   }
 
   takeCaptures() {
     const look = this.cameras.lookPose();
-    const aim = (camera) => {
+    const aimView = (camera) => {
       if (look) camera.setModelMatrix(look.matrix);
       else camera.lookAt(this.orbit.eye(), this.orbit.center, [0, 0, 1]);
       camera.setProjectionFov(look?.fovy ?? 45, 1, 0.01, this.viewFar, Filament.Camera$Fov.VERTICAL);
     };
     for (const shot of [...this.captures]) {
-      const pixels = this.cameras.snapshot(shot.size, aim);
+      const { width: w, height: h } = shot;
+      const pixels = this.cameras.snapshot(w, shot.aim ?? aimView, h, shot.aux);
       if (!pixels && --shot.tries > 0) continue;  // Filament skipped the frame: again after the next one
       this.captures.splice(this.captures.indexOf(shot), 1);
       if (!pixels) { shot.resolve(null); continue; }
-      const n = shot.size, row = 4 * n, c = Object.assign(document.createElement('canvas'), { width: n, height: n });
-      const ctx = c.getContext('2d'), image = ctx.createImageData(n, n), out = image.data;
-      for (let y = 0; y < n; y++) out.set(pixels.subarray((n - 1 - y) * row, (n - y) * row), y * row);  // GL reads bottom up
+      if (shot.aux) { shot.resolve(Cameras.decodeAux(pixels, w, h, shot.aux)); continue; }
+      const row = 4 * w, image = new ImageData(w, h), out = image.data;
+      for (let y = 0; y < h; y++) out.set(pixels.subarray((h - 1 - y) * row, (h - y) * row), y * row);  // GL reads bottom up
       for (let i = 3; i < out.length; i += 4) out[i] = 255;
-      ctx.putImageData(image, 0, 0);
-      c.toBlob(shot.resolve, 'image/jpeg', 0.85);
+      shot.resolve(image);
     }
   }
 
@@ -3592,6 +3614,46 @@ try {
     capture: (size) => app.capture(size),
     // Robot `r`'s bodies, joints and actuators (describeRobot, inspect.js).
     describe: (r, only) => describeRobot(app, r, only),
+    // Moves spawned thing `r` so that its footprint (the middle of its
+    // collision bounds) is at x, y and its bottom at z, turned to `yaw` (its
+    // root body's heading, rad): left out, each stays as it is. A thing on a
+    // free joint moves at once, at rest (its spawn pose too: Reset keeps
+    // it); a fixed one by rebuilding the world. Returns its bounds then.
+    async place(r, { x, y, z, yaw } = {}) {
+      await settled(() => true);
+      const box = () => describeRobot(app, r).bounds;
+      const b0 = box();
+      if (!b0) throw new Error(`${r.prefix.slice(0, -1)} has no collision geoms to place by`);
+      const mid = (b) => [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, b.min[2]];
+      const turn = (p, c, a) => {  // p about the vertical through c, by a
+        const ca = Math.cos(a), sa = Math.sin(a), dx = p[0] - c[0], dy = p[1] - c[1];
+        return [c[0] + ca * dx - sa * dy, c[1] + sa * dx + ca * dy, p[2]];
+      };
+      const j = app.rootFreeJoint(r), { model, data } = app;
+      const headingOf = (q) => Math.atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] * q[2] + q[3] * q[3]));
+      const root = j >= 0 && (() => { const a = model.jnt_qposadr[j]; return { p: [...data.qpos.subarray(a, a + 3)], q: [...data.qpos.subarray(a + 3, a + 7)] }; })();
+      const heading = root ? headingOf(root.q) : r.yaw ?? 0;
+      const da = yaw == null ? 0 : Math.atan2(Math.sin(yaw - heading), Math.cos(yaw - heading));
+      const c0 = mid(b0), want = [x ?? c0[0], y ?? c0[1], z ?? c0[2]];
+      const shift = (p, c) => turn(p, c, da).map((v, i) => v + want[i] - c[i]);
+      if (root) {
+        const hw = Math.cos(da / 2), hz = Math.sin(da / 2), [w, qx, qy, qz] = root.q;  // (hw, 0, 0, hz) * quat
+        const q = [hw * w - hz * qz, hw * qx - hz * qy, hw * qy + hz * qx, hw * qz + hz * w];
+        app.placeFree(r, shift(root.p, c0), q, true);
+        await new Promise((res) => setTimeout(res, app.net ? 400 : 50));
+        // Turning moves the bounds' middle a little (they are axis-aligned): once more, by what is left.
+        const c1 = mid(box()), a = model.jnt_qposadr[j], p = [...data.qpos.subarray(a, a + 3)];
+        if (Math.hypot(want[0] - c1[0], want[1] - c1[1], want[2] - c1[2]) > 0.001) {
+          app.placeFree(r, p.map((v, i) => v + want[i] - c1[i]), [...data.qpos.subarray(a + 3, a + 7)], true);
+          await new Promise((res) => setTimeout(res, app.net ? 400 : 50));
+        }
+      } else {
+        const pos = shift(r.pos ?? [0, 0, 0], c0);
+        if (!(await moveFixed(r, pos, (r.yaw ?? 0) + da))) throw new Error('busy (try again)');
+        await settled(() => true);
+      }
+      return describeRobot(app, robots.find((x) => x.prefix === r.prefix) ?? r).bounds;  // (a shared world's scene brings new robot objects)
+    },
     // The Physics panel's options changed by `changes` ({gravity: [0, 0, -1.6], speed: 2}…).
     async setPhysics(changes) {
       const bad = Object.keys(changes).filter((k) => !PHYSICS_KEYS.includes(k));

@@ -95,6 +95,32 @@ robot, which browser holds its ROS (the one that switched it on, op
 switch is off limits, so its joint states do not go out twice. `/clock` is
 held the same way (the first browser with Clock on and a robot on).
 
+## Real camera: the real table, seen in the lobby
+
+Below the world's options, **Real camera** takes in a calibrated camera
+looking at the real arm's table (`public/js/ros/realcam.js`,
+`app.realCamera`), for the Agent to rebuild that table in the lobby
+([agent.md](agent.md)). The lobby calibrates nothing: it takes, under the
+camera's namespace (**Camera**, e.g. `front`), what whatever calibrated it
+publishes, as [bambot](https://github.com/yxzhan/bambot) does for a camera
+it has table-calibrated with its AprilTag sheets:
+
+- `<ns>/image_raw/compressed` (`sensor_msgs/CompressedImage`, JPEG or PNG;
+  rosbridge sends at most 5 a second),
+- `<ns>/camera_info` (`sensor_msgs/CameraInfo`: `k`'s fx, fy, cx, cy; no
+  distortion assumed; scaled if the pictures are of another size),
+- `/tf_static` from `base_link` to `camera_info`'s frame (the optical frame:
+  z forward, x right, y down).
+
+`base_link` is put at the root body of **Anchor** (a spawned robot's name
+or label; empty: the first SO-101), so the camera stands over the lobby's
+arm where the real one stands over the real arm; the table is the plane
+2.4 mm under `base_link` (the SO-101 base's underside, bambot's
+`table_z_mm`). The section shows what has come (the picture's size and age,
+the focal length, where the camera is, the table's height, the anchor),
+what is missing, and the newest picture. **Bridge**: empty for the default
+one. The settings stay in this browser.
+
 ## ROS profiles: named like the real robot
 
 A robot file can have a profile in `public/json/ros_profiles.json` (keyed

@@ -41,6 +41,10 @@ const FALLBACK_BETA = 'server-side-fallback-2026-07-01';  // fallbacks: "default
 const MAX_STEPS = 40;     // requests per message at most (a runaway loop stops)
 const SHOT_SIZE = 640;    // px, the screenshot tool's picture (square)
 const RESULT_CHARS = 20000;  // a tool result longer than this is cut
+const REAL_MAX = 1280;    // px: the real camera's pictures (real_image, compare) at most this long a side
+const REAL_ZOOM = 800;    // px: a crop enlarged to about this long a side (at most 4 times)
+// compare's outline colors, one per spawned thing (bright, apart from each other)
+const PALETTE = [[255, 0, 255], [0, 255, 255], [255, 140, 0], [80, 255, 80], [255, 60, 60], [80, 160, 255], [255, 255, 0], [255, 120, 200]];
 
 const round = (v, n = 3) => (typeof v === 'number' ? Number(v.toFixed(n)) : v);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -53,7 +57,13 @@ How things move: robots walk or drive to goal poses (set_goal, move; a goal is l
 
 Spawning: find a model with search_assets, then spawn it; walking robots (Unitree G1, Spot, Go2, Microduck) get their walking policy switched on by themselves where one is installed. Leave about a metre between robots.
 
-Work step by step and check what happened with get_world_state, or screenshot when the picture matters (a fall, where things are); set_view first to look at the right spot. Keep replies short; answer in the user's language.`;
+Work step by step and check what happened with get_world_state, or screenshot when the picture matters (a fall, where things are); set_view first to look at the right spot. Keep replies short; answer in the user's language.
+
+The real table (when the ROS panel's Real camera is on; real_camera says): a fixed, calibrated camera looks at the real SO-101 arm's table, and its pose and intrinsics are known in this world, so the lobby can be made to look like the real table:
+1. real_image (grid on) to see what is on the table; zoom with crop for small things.
+2. For each object: search_assets for the closest model (shape and size matter more than the name); locate the pixel where its bottom meets the table, at the middle of its footprint (not its top: a ray through the top lands behind it); spawn it there with z = table_z, then set_pose with the located x, y (spawn places a model's origin, set_pose its footprint's middle). A size: locate two pixels on the table at its ends. A tall thing's footprint hidden: locate its top face's middle with height = its height.
+3. compare (outlines) to see each lobby thing's outline over the real picture, labelled; set_pose (x, y, yaw) until the outlines match. The arm itself should match already: if it does not, the calibration or the anchor is off; say so rather than moving things to fit.
+Do not move the real arm for this unless the user asks.`;
 
 // The tools: [definition, run(input, ctx)]. A run returns what the tool
 // gives back (JSON-able, or {content} for image blocks) or throws.
@@ -339,7 +349,208 @@ function tools(agent) {
       });
       return { content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } }, { type: 'text', text: `the view at sim time ${round(app.data?.time ?? 0, 2)} s` }], image: data };
     }],
+
+    [{
+      name: 'real_camera',
+      description: "The real camera (the ROS panel's Real camera): whether it is on, its pictures, its intrinsics and pose in this world (position, the way it looks, table_z: the real table's height here), the anchor robot standing for the real arm, and what is missing.",
+      input_schema: { type: 'object', properties: {} },
+    }, () => realCam().status()],
+
+    [{
+      name: 'real_image',
+      description: 'The real camera\'s newest picture. Pixel coordinates are always the full picture\'s (u right, v down from its top-left corner), also in a crop: grid (default on) draws them every few pixels, labelled at the edges, to read positions off. crop [u0, v0, u1, v1] shows that part enlarged.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          crop: { type: 'array', items: { type: 'number' }, description: '[u0, v0, u1, v1] px of the full picture' },
+          grid: { type: 'boolean', description: 'default true' },
+        },
+      },
+    }, async ({ crop, grid = true }) => {
+      const { g, real } = await realView();
+      const view = cropOf(g, crop), c = canvasFor(view);
+      c.ctx.drawImage(real, view.u0, view.v0, view.w, view.h, 0, 0, c.width, c.height);
+      if (grid) drawGrid(c, view);
+      return pictureResult(c, `real picture ${g.width}x${g.height} px${crop ? `, crop [${view.u0}, ${view.v0}, ${view.u0 + view.w}, ${view.v0 + view.h}]` : ''}, ${ageOf()}${grid ? `; grid every ${view.step} px` : ''}`);
+    }],
+
+    [{
+      name: 'locate',
+      description: "Where pixels of the real picture are in this world: each pixel's ray from the real camera, met with the plane `height` m over the real table (default 0: the table top). Returns world [x, y, z] per pixel (and the table's z). For an object on the table: the pixel at the middle of where it touches the table.",
+      input_schema: {
+        type: 'object',
+        properties: {
+          points: { type: 'array', items: { type: 'object', properties: { u: { type: 'number' }, v: { type: 'number' }, height: { type: 'number', description: 'm over the table, default 0' } }, required: ['u', 'v'] } },
+        },
+        required: ['points'],
+      },
+    }, ({ points }) => {
+      const rc = realCam(), g = geometryOrThrow();
+      return {
+        table_z: round(rc.tableZ(g), 4),
+        points: points.map(({ u, v, height = 0 }) => {
+          const p = rc.locate(g, num(u, 'u'), num(v, 'v'), num(height, 'height'));
+          return { u, v, height, world: p ? p.map((k) => round(k)) : null, ...(!p && { note: 'the ray does not meet that plane (above the horizon)' }) };
+        }),
+      };
+    }],
+
+    [{
+      name: 'compare',
+      description: "This world seen from the real camera (its pose and intrinsics), over the real picture: mode 'outlines' (default: each spawned thing's silhouette outlined on the real picture, in its own color, its name at its middle), 'blend' (the lobby's view and the real picture, half each) or 'sim' (the lobby's view alone). Same pixels as real_image; crop and grid as there.",
+      input_schema: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['outlines', 'blend', 'sim'] },
+          crop: { type: 'array', items: { type: 'number' } },
+          grid: { type: 'boolean', description: 'default false' },
+        },
+      },
+    }, async ({ mode = 'outlines', crop, grid = false }) => {
+      const rc = realCam(), { g, real } = await realView();
+      const things = lobby().robots().map((r, i) => ({ r, name: r.prefix.slice(0, -1), color: PALETTE[i % PALETTE.length] }));
+      const full = Object.assign(document.createElement('canvas'), { width: g.width, height: g.height }), fx = full.getContext('2d');
+      if (mode === 'outlines') {
+        const ids = await rc.render(g, 'segmentation');
+        if (!ids) throw new Error('the lobby did not render (is the page hidden?)');
+        fx.drawImage(real, 0, 0, g.width, g.height);
+        const out = fx.getImageData(0, 0, g.width, g.height), o = out.data, W = g.width, H = g.height;
+        const colorOf = new Map(things.filter(({ r }) => r.segId).map(({ r, color }) => [r.segId, color]));
+        const thing = (i) => (ids[i] === 1 ? 0 : ids[i] >> 16);  // (1: the floor)
+        for (let y = 0; y < H; y++) {
+          for (let x = 0; x < W; x++) {
+            const i = y * W + x, t = thing(i);
+            if (!t) continue;
+            const edge = x === 0 || y === 0 || x === W - 1 || y === H - 1
+              || thing(i - 1) !== t || thing(i + 1) !== t || thing(i - W) !== t || thing(i + W) !== t;
+            if (!edge) continue;
+            const col = colorOf.get(t) ?? [255, 255, 255];
+            for (const j of [i, x + 1 < W ? i + 1 : i, y + 1 < H ? i + W : i]) o.set(col, 4 * j);  // 2 px wide
+          }
+        }
+        fx.putImageData(out, 0, 0);
+      } else {
+        const sim = await rc.render(g);
+        if (!sim) throw new Error('the lobby did not render (is the page hidden?)');
+        if (mode === 'sim') fx.putImageData(sim, 0, 0);
+        else {
+          fx.drawImage(real, 0, 0, g.width, g.height);
+          const out = fx.getImageData(0, 0, g.width, g.height), o = out.data, si = sim.data;
+          for (let i = 0; i < o.length; i += 4) for (let k = 0; k < 3; k++) o[i + k] = (o[i + k] + si[i + k]) >> 1;
+          fx.putImageData(out, 0, 0);
+        }
+      }
+      const view = cropOf(g, crop), c = canvasFor(view);
+      c.ctx.drawImage(full, view.u0, view.v0, view.w, view.h, 0, 0, c.width, c.height);
+      if (grid) drawGrid(c, view);
+      const shown = [];
+      for (const { r, name, color } of things) {
+        const b = lobby().describe(r).bounds;
+        const px = b && rc.project(g, [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2));
+        if (!px) continue;
+        shown.push(`${name} (${r.label}) at ${px.map((k) => Math.round(k)).join(',')}`);
+        label(c, view, px, name, mode === 'outlines' ? color : [127, 255, 212]);
+      }
+      return pictureResult(c, `${mode} at sim time ${round(app.data?.time ?? 0, 2)} s; real picture ${ageOf()}; the lobby's things: ${shown.join('; ') || 'none in view'}`);
+    }],
+
+    [{
+      name: 'set_pose',
+      description: "Moves a spawned thing: the middle of its footprint (its collision bounds) to x, y, its bottom to z, and its heading to yaw (rad, its root body's). Left out: as it is. A free object is put there at once, at rest; a fixed one (furniture) by rebuilding the world. Returns its bounds then.",
+      input_schema: {
+        type: 'object',
+        properties: { name: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' }, yaw: { type: 'number' } },
+        required: ['name'],
+      },
+    }, async ({ name, x, y, z, yaw }) => {
+      const opt = (v, w) => (v == null ? undefined : num(v, w));
+      const b = await lobby().place(robotOf(name), { x: opt(x, 'x'), y: opt(y, 'y'), z: opt(z, 'z'), yaw: opt(yaw, 'yaw') });
+      return { name, bounds: b && { min: b.min.map((k) => round(k)), max: b.max.map((k) => round(k)) } };
+    }],
   ];
+
+  // ---- the real camera's tools (ros/realcam.js) ----
+
+  function realCam() { return app.realCamera; }
+  function geometryOrThrow() {
+    const rc = realCam();
+    if (!rc.settings.on) throw new Error("the real camera is off: switch it on in the ROS panel (Real camera)");
+    const g = rc.geometry();
+    if (g.missing) throw new Error(g.missing);
+    return g;
+  }
+  async function realView() {
+    const rc = realCam();
+    if (!rc.settings.on) throw new Error("the real camera is off: switch it on in the ROS panel (Real camera)");
+    if (!rc.fresh) throw new Error(rc.status().missing ?? 'no picture');
+    const real = await rc.image();
+    const g = geometryOrThrow();
+    return { g, real };
+  }
+  function ageOf() {
+    const f = realCam().frame;
+    return f ? `${((performance.now() - f.at) / 1000).toFixed(1)} s old` : 'none';
+  }
+  // The part of the picture shown and how big: {u0, v0, w, h, scale, step (grid)}.
+  function cropOf(g, crop) {
+    let [u0, v0, u1, v1] = Array.isArray(crop) && crop.length === 4 ? crop.map(Number) : [0, 0, g.width, g.height];
+    u0 = Math.max(0, Math.min(g.width - 8, Math.floor(u0))); v0 = Math.max(0, Math.min(g.height - 8, Math.floor(v0)));
+    u1 = Math.max(u0 + 8, Math.min(g.width, Math.ceil(u1))); v1 = Math.max(v0 + 8, Math.min(g.height, Math.ceil(v1)));
+    const w = u1 - u0, h = v1 - v0, long = Math.max(w, h);
+    const scale = long > REAL_MAX ? REAL_MAX / long : Math.min(4, Math.max(1, REAL_ZOOM / long));
+    const step = [5, 10, 20, 25, 50, 100, 200, 250, 500].find((k) => long / k <= 14) ?? 1000;
+    return { u0, v0, w, h, scale, step };
+  }
+  function canvasFor(view) {
+    const c = Object.assign(document.createElement('canvas'), { width: Math.round(view.w * view.scale), height: Math.round(view.h * view.scale) });
+    c.ctx = c.getContext('2d');
+    c.ctx.imageSmoothingQuality = 'high';
+    return c;
+  }
+  function drawGrid(c, view) {
+    const { ctx } = c, { u0, v0, w, h, scale, step } = view;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 230, 0, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.font = '11px sans-serif';
+    ctx.textBaseline = 'top';
+    const tag = (text, x, y) => {
+      const m = ctx.measureText(text);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+      ctx.fillRect(x, y, m.width + 4, 13);
+      ctx.fillStyle = 'rgb(255, 230, 0)';
+      ctx.fillText(text, x + 2, y + 1);
+    };
+    for (let u = Math.ceil(u0 / step) * step; u <= u0 + w; u += step) {
+      const x = Math.round((u - u0) * scale) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, c.height); ctx.stroke();
+      tag(String(u), x + 1, 0);
+    }
+    for (let v = Math.ceil(v0 / step) * step; v <= v0 + h; v += step) {
+      const y = Math.round((v - v0) * scale) + 0.5;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(c.width, y); ctx.stroke();
+      if (v > v0) tag(String(v), 0, y + 1);
+    }
+    ctx.restore();
+  }
+  function label(c, view, [u, v], text, color = [127, 255, 212]) {
+    const x = (u - view.u0) * view.scale, y = (v - view.v0) * view.scale;
+    if (x < 0 || y < 0 || x > c.width || y > c.height) return;
+    const { ctx } = c;
+    ctx.save();
+    ctx.font = 'bold 13px sans-serif';
+    const m = ctx.measureText(text);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+    ctx.fillRect(x - m.width / 2 - 3, y - 8, m.width + 6, 16);
+    ctx.fillStyle = `rgb(${color.join(',')})`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x - m.width / 2, y);
+    ctx.restore();
+  }
+  function pictureResult(c, text) {
+    const data = c.toDataURL('image/jpeg', 0.88).split(',')[1];
+    return { content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } }, { type: 'text', text }], image: data };
+  }
 
   // set_goal: yaw given or each robot's way there.
   function goalsTo(robots, x, y, yaw) {

@@ -64,7 +64,7 @@ export class RosBridge {
       this.status = 'connected';
       this.error = '';
       for (const [topic, { type }] of this.published) this.raw({ op: 'advertise', topic, type });
-      for (const [topic, { type }] of this.subscribed) this.raw({ op: 'subscribe', topic, type, queue_length: 1 });
+      for (const [topic, { type, opts }] of this.subscribed) this.raw({ op: 'subscribe', topic, type, queue_length: 1, ...opts });
       this.changed();
     };
     ws.onmessage = (e) => { if (ws === this.ws) this.receive(e.data); };
@@ -126,11 +126,14 @@ export class RosBridge {
   }
 
   // handler(msg) for every message on `topic`; returns the unsubscribe.
-  subscribe(topic, type, handler) {
+  // `opts`: more of rosbridge's subscribe fields, e.g. {throttle_rate: ms}
+  // (the first subscriber's count; a picture stream need not come at its
+  // full rate), {queue_length: n} (default 1: the newest only).
+  subscribe(topic, type, handler, opts = {}) {
     let s = this.subscribed.get(topic);
     if (!s) {
-      this.subscribed.set(topic, s = { type, handlers: new Set() });
-      this.raw({ op: 'subscribe', topic, type, queue_length: 1 });
+      this.subscribed.set(topic, s = { type, opts, handlers: new Set() });
+      this.raw({ op: 'subscribe', topic, type, queue_length: 1, ...opts });
     }
     s.handlers.add(handler);
     return () => {
