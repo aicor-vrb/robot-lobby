@@ -80,7 +80,7 @@ TIMESTEP = 0.005             # s: the physics' step
 CONE = "pyramidal"           # the friction cone
 SYNC = 60                    # a server's world: its states a second
 LIVE = True                  # CRAM's world shown live in the session's cramera viewer (its address printed); off: CRAM's world starts faster
-SAVE_AS = "garmi_tray"       # the live recording saved as this scene (and the time: garmi_tray_1203_1542) once GARMI's last step
+SAVE_AS = "garmi_tray"       # the live recording saved as this scene (and the time: garmi_tray_1203_154210) once GARMI's last step
                              # is done (lobby_cram.live_save; None: not saved); the cramera viewer lists it
 DRAWER_BODY = DRAWER.removesuffix("_joint")  # (CRAM's body of the drawer: what the bowl lies in)
 OBJECTS = ("bowl", "tray")   # what CRAM's world has of the lobby's objects (the tray: no semantic annotation, kept clear of)
@@ -101,6 +101,8 @@ LIFTED = 0.05                # m: and this much over where it lay at first (chec
                              # CRAM's pick lifts it only some 3 cm, the bowl hanging tilted from its rim, its middle less)
 LIVE_SYNC = 0.2              # s (wall): CRAM's world taken to the lobby's state this often at most (LiveSync; None: only as
                              # each step is planned), a cell after the last one's reply, none while CRAM plans
+COLLISION_AVOIDANCE = True  # False: CRAM plans GARMI's steps without collision avoidance (lobby_cram.garmi_act's
+                             # collision_avoidance: its arms and its base's drive keep clear of nothing)
 WAIT_FOR_G1 = True          # False: no waiting for the G1 to bring the tray: GARMI drives to it where it lies (on the
                              # white table, some 4 m off) and puts the bowl on it there (to try the place alone)
 TRAY_NEAR = 1.5              # m: the tray this near GARMI's base (across the floor) for the place
@@ -205,7 +207,7 @@ def act_cell(action, obj=None, target=None, **extra):
     base, q, poses, kw = sync_args()
     target = target() if callable(target) else target
     return lobby.cram_call("garmi_act", action, base, q, poses, obj=obj, target=target and [float(v) for v in target],
-                           sync="full", **kw, **extra)
+                           sync="full", collision_avoidance=COLLISION_AVOIDANCE, **kw, **extra)
 
 
 def tray_frame():
@@ -222,9 +224,10 @@ def on_tray():
 
 
 def save_cell():
-    """The live recording saved as a scene (lobby_cram.live_save), named SAVE_AS and the time."""
-    return lobby.cram_call("live_save", f"{SAVE_AS}_{_clock.strftime('%m%d_%H%M')}",
-                           task="GARMI takes the bowl out of the drawer and puts it on the tray the G1 holds")
+    """The live recording saved as a scene (lobby_cram.live_save), named SAVE_AS and the time; its task
+    "handover" and the time (the cramera viewer lists one recording of a task: each its own), its robot "garmi"."""
+    at = _clock.strftime('%m%d_%H%M%S')
+    return lobby.cram_call("live_save", f"{SAVE_AS}_{at}", task=f"handover_{at}", robot="garmi")
 
 
 def saved(r):
@@ -604,7 +607,7 @@ steps = py_trees.composites.Sequence("GARMI's steps", memory=True, children=[
     open_drawer(),     # (GARMI opens the drawer)
     take_out("bowl"),  # (and takes the bowl out)
     onto_tray("bowl"),  # (and puts it on the tray the G1 holds)
-    close_drawer(),     # (and shuts the drawer)
+    # close_drawer(),     # (and shuts the drawer)
     *([py_trees.decorators.FailureIsSuccess("save the recording (a failed save: its message, the sync kept on)",
                                             lobby.CramRun("save the recording", save_cell, on_result=saved))]
       if LIVE and SAVE_AS else []),
