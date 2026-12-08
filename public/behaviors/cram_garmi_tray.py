@@ -223,11 +223,19 @@ def on_tray():
     return x, y, floor + BOWL_ORIGIN
 
 
-def save_cell():
-    """The live recording saved as a scene (lobby_cram.live_save), named SAVE_AS and the time; its task
-    "handover" and the time (the cramera viewer lists one recording of a task: each its own), its robot "garmi"."""
+def save_cell(failed=False):
+    """The live recording saved as a scene (lobby_cram.live_save), named SAVE_AS and the time (failed: SAVE_AS,
+    "failed" and the time: a step failed for good); its task "handover" and the time (the cramera viewer lists
+    one recording of a task: each its own), its robot "garmi"."""
     at = _clock.strftime('%m%d_%H%M%S')
-    return lobby.cram_call("live_save", f"{SAVE_AS}_{at}", task=f"handover_{at}", robot="garmi")
+    return lobby.cram_call("live_save", f"{SAVE_AS}_{'failed_' if failed else ''}{at}", task=f"handover_{at}", robot="garmi")
+
+
+def save(failed=False):
+    """The recording saved (save_cell); a failed save only its message, the sync kept on."""
+    return py_trees.decorators.FailureIsSuccess(
+        "save the recording (a failed save: its message, the sync kept on)",
+        lobby.CramRun("save the recording" + (" (a step failed)" if failed else ""), lambda: save_cell(failed), on_result=saved))
 
 
 def saved(r):
@@ -603,15 +611,19 @@ def onto_tray(obj):
             step("park"), OnTray(f"place {obj}: check")]), TRIES)
 
 
-steps = py_trees.composites.Sequence("GARMI's steps", memory=True, children=[
+tasks = py_trees.composites.Sequence("GARMI's steps", memory=True, children=[
     open_drawer(),     # (GARMI opens the drawer)
     take_out("bowl"),  # (and takes the bowl out)
     onto_tray("bowl"),  # (and puts it on the tray the G1 holds)
     # close_drawer(),     # (and shuts the drawer)
-    *([py_trees.decorators.FailureIsSuccess("save the recording (a failed save: its message, the sync kept on)",
-                                            lobby.CramRun("save the recording", save_cell, on_result=saved))]
-      if LIVE and SAVE_AS else []),
 ])
+# the recording saved after the last step, and also when a step fails for good (its tries used up: the tree
+# then fails, the recording saved first, as SAVE_AS_failed_<time>)
+steps = py_trees.composites.Selector("GARMI's steps, the recording saved", memory=True, children=[
+    py_trees.composites.Sequence("GARMI's steps, save", memory=True, children=[tasks, save()]),
+    py_trees.composites.Sequence("a step failed: save, fail", memory=True, children=[
+        save(failed=True), py_trees.behaviours.Failure("a step failed")]),
+]) if LIVE and SAVE_AS else tasks
 spawn = lobby.Spawn("kitchen, table, tray, bowl, GARMI, G1 and TIAGo", things)
 root = py_trees.composites.Sequence("GARMI (CRAM); G1, TIAGo (teleoperated): the bowl onto the tray", memory=True, children=[
     spawn,
