@@ -2186,12 +2186,41 @@ def _garmi_sync_full(world, robot, base, joints, poses, env_joints, held_here, h
     return synced
 
 
+def _garmi_show(world, conn, dofs):
+    """CRAM's own positions of `dofs` (of the connection `conn`; None: a finger's joint) kept,
+    the first time garmi_sync shows the lobby's instead (GARMI["shown"]: dof id -> (position,
+    conn)), for _garmi_unshow to put back before the next plan."""
+    shown = GARMI.setdefault("shown", {})
+    for d in dofs:
+        shown.setdefault(d.id, (float(world.state[d.id].position), conn))
+
+
+def _garmi_unshow(world):
+    """CRAM's own state back where garmi_sync showed the lobby's (_garmi_show): its fingers as
+    it commanded them, and an object held on one side only (picked by CRAM, not yet in a hand
+    here; put down by CRAM, still in a hand here) where CRAM's plan left it: in its grasp, or
+    where it put it. An object whose connection was made anew since (moved under another
+    parent) is left as it is. Returns how many degrees of freedom were put back."""
+    shown = GARMI.pop("shown", None) or {}
+    k = 0
+    for dof, (q, conn) in shown.items():
+        if conn is not None and conn.child.parent_connection is not conn:
+            continue
+        world.state[dof].position = q
+        k += 1
+    if shown:
+        world.notify_state_change()
+    return k
+
+
 def garmi_sync(base, joints, poses=None, env_joints=None, held_here=None, passive_state=None, held_pose="lobby", obj_tol=0.0):
     """CRAM's world (garmi_start's) to the lobby's state now, nothing planned: as garmi_act's
     sync "full" and passive_state, between the steps and while they play (the cramera
-    viewer following the lobby: it shows CRAM's world as it changes), but what CRAM holds
-    and no hand here does stays in its hand (a plan playing: the next garmi_act takes the
-    lobby's state as it does); the world's state only, set at once (no
+    viewer following the lobby: it shows CRAM's world as it changes), and what is held on
+    one side only (a plan playing: the bowl in CRAM's hand at the end of a pick while the
+    lobby's hand still reaches for it; put down at the end of a place while the lobby's hand
+    still carries it) and GARMI's fingers shown as the lobby has them, CRAM's own kept
+    (_garmi_show) and put back before the next plan (garmi_act: _garmi_unshow); the world's state only, set at once (no
     world.modify_world: some 70 ms each). Returns Reply {ok, ms} or {ok: False, error}."""
     if GARMI is None:
         return Reply(ok=False, error="no GARMI world: garmi_start(...) first")
@@ -2208,9 +2237,15 @@ def garmi_sync(base, joints, poses=None, env_joints=None, held_here=None, passiv
                 continue  # (not CRAM's, or no joint of one degree of freedom)
         levels = getattr(world, "_lobby_levels", {})
         for n in GARMI["objects"]:
-            if n not in (poses or {}) or (n in here) != (n in cram_held) or n in cram_held and held_pose != "lobby":
-                continue  # (held on one side only: CRAM's hand, the lobby's not yet, a plan playing; or the other way, as garmi_act leaves it)
+            if n not in (poses or {}) or n in here and n in cram_held and held_pose != "lobby":
+                continue  # (held on both sides: as CRAM's grasp has it)
             body = world.get_body_by_name(n)
+            if (n in here) != (n in cram_held):  # (held on one side only, a plan playing: shown where the lobby has it)
+                conn = body.parent_connection
+                _garmi_show(world, conn, conn.dofs)
+                conn.origin = HomogeneousTransformationMatrix(data=_object_pose(poses[n], None if n in here else levels.get(n)),
+                                                              reference_frame=world.root)
+                continue
             parent_name = GARMI["parents"].get(n)
             parent = world.get_body_by_name(parent_name) if parent_name else world.root
             M = _object_pose(poses[n], levels.get(n))
@@ -2224,12 +2259,13 @@ def garmi_sync(base, joints, poses=None, env_joints=None, held_here=None, passiv
         if base is not None:
             robot.root.parent_connection.origin = _tf(*[float(v) for v in base[:2]], 0, float(base[2]))
         for j, q in (joints or {}).items():
-            if "finger" in j:
-                continue
             try:
-                world.state[world.get_connection_by_name(j).raw_dof.id].position = float(q)
+                dof = world.get_connection_by_name(j).raw_dof
             except Exception:
                 continue
+            if "finger" in j:  # (shown as the lobby has them; CRAM's, what it commanded, back before the next plan)
+                _garmi_show(world, None, [dof])
+            world.state[dof.id].position = float(q)
         _garmi_passive_sync(world, passive_state)  # (its notify_state_change: all of it at once)
         return Reply(ok=True, ms=round(1000 * (time.time() - t0)))
     except Exception as e:
@@ -2297,6 +2333,7 @@ def garmi_act(action, base, joints, poses=None, obj=None, target=None, collision
     t0 = time.time()
     try:
         world, robot, kinds = GARMI["world"], GARMI["robot"], GARMI["kinds"]
+        _garmi_unshow(world)  # (CRAM's own fingers and what it holds, or put down, where its last plan left them)
         if sync == "full":
             synced, reset_ = _garmi_sync_full(world, robot, base, joints, poses, env_joints, held_here, held_pose, obj_tol), None
         elif sync == "tolerant":
