@@ -1,7 +1,7 @@
 # CRAM plans for GARMI, a person teleoperates a G1 (in VR): in an L-shaped kitchen, a
 # coraplex bowl lies in the top drawer of the drawer stack at its long side's right end; a
 # wooden tray with a hand hole in each end lies on a white table some way off. At the
-# table's other sides stand AICOR's TIAGo and a Spot with its arm, teleoperated (in VR) too
+# table's other side stands AICOR's TIAGo, teleoperated (in VR) too
 # (TELEOP): CRAM's world has them where the lobby has them, as the G1, GARMI keeping clear.
 # The person, as the G1 (Dex3 hands: two fingers in each hole), lifts the tray
 # off the table and carries it to the kitchen, beside GARMI; GARMI, by CRAM,
@@ -52,8 +52,6 @@ GARMI = "mjcf_assets/robots/aicor/garmi_planar/garmi_planar.xml"  # (its base on
 G1 = "unitree_g1_with_hands"  # (menagerie's, Dex3 hands)
 G1_MODEL = "mjcf_assets/robots/mujoco_menagerie/unitree_g1/g1_with_hands.xml"  # (its file, for CRAM)
 TIAGO = "mjcf_assets/robots/aicor/tiago/tiago.xml"  # (AICOR's TIAGo, its base planar; teleoperated in VR)
-SPOT = "mjcf_assets/robots/mujoco_menagerie/boston_dynamics_spot/spot_arm.xml"  # (Spot with its arm, its body on a free joint;
-                             # teleoperated in VR)
 TOP = 0.725                  # the white table's top (m)
 
 KITCHEN = (0.0, 0.0, 0.0)    # the kitchen: x, y, yaw (its front, the drawers' fronts, towards its -y)
@@ -73,12 +71,10 @@ TRAY_AT = (TABLE_AT[0], TABLE_AT[1] + 0.24, math.pi / 2)  # on the table, turned
                                                           # right), its -x side (where GARMI comes from) at -y
 G1_AT = (TABLE_AT[0], TABLE_AT[1] + 0.85, -math.pi / 2)  # before the table's +y edge, facing it (-y)
 TIAGO_AT = (TABLE_AT[0] - 1, TABLE_AT[1], 0.0)  # before the table's -x edge, facing it (+x)
-SPOT_AT = (TABLE_AT[0] + 1.1, TABLE_AT[1], math.pi)  # before its +x edge, facing it (-x; its body some 1.1 m long)
 # the robots people teleoperate (in VR), CRAM's GARMI keeping clear of them: the lobby's name, model, (CRAM's) file,
 # the body CRAM's world puts where the lobby has it (its root), where it stands
 TELEOP = (("g1", G1, G1_MODEL, "pelvis", G1_AT),
-          ("tiago", TIAGO, TIAGO, "base_footprint", TIAGO_AT),
-          ("spot", SPOT, SPOT, "body", SPOT_AT))
+          ("tiago", TIAGO, TIAGO, "base_footprint", TIAGO_AT))
 NOSLIP = 10                  # the noslip post-pass's iterations (a held thing slips less)
 TIMESTEP = 0.005             # s: the physics' step
 CONE = "pyramidal"           # the friction cone
@@ -121,7 +117,7 @@ OBJ_TOL = 0.015              # m: an object no hand holds left where CRAM has it
 CHECK_WAIT = 3.0             # s (simulated): the tree waits this long after each check (its log seen)
 HANDS = ("left_fr3_hand", "right_fr3_hand")
 GRIPPING = (0.0005, 0.036)   # m: a hand's finger this far out, closed on something (0: closed on nothing, 0.04: open)
-plan = {}                    # the lobby's names: "kitchen", "table", "tray", "bowl", "garmi", "g1", "tiago", "spot"
+plan = {}                    # the lobby's names: "kitchen", "table", "tray", "bowl", "garmi", "g1", "tiago"
 state = {}                   # "held": the objects CRAM's GARMI holds after the last plan, "lay": where each lay at first
 
 
@@ -244,7 +240,7 @@ def world_built(r):
 class Ready(py_trees.behaviour.Behaviour):
     """Notes the names, sets noslip, the cone and the timestep (a server's world:
     the sync rate too, for everyone there), switches GARMI's IK off (its joints are
-    CRAM's) and its base controller off (Execute sets its base's joints' targets). The teleoperated robots' (G1, TIAGo, Spot) controllers are left as they are (the people's, in VR)."""
+    CRAM's) and its base controller off (Execute sets its base's joints' targets). The teleoperated robots' (G1, TIAGo) controllers are left as they are (the people's, in VR)."""
 
     def update(self):
         plan.update(zip(("kitchen", "table", "tray", "bowl", "garmi", *(t[0] for t in TELEOP)), spawn.names))
@@ -613,8 +609,8 @@ steps = py_trees.composites.Sequence("GARMI's steps", memory=True, children=[
                                             lobby.CramRun("save the recording", save_cell, on_result=saved))]
       if LIVE and SAVE_AS else []),
 ])
-spawn = lobby.Spawn("kitchen, table, tray, bowl, GARMI, G1, TIAGo and Spot", things)
-root = py_trees.composites.Sequence("GARMI (CRAM); G1, TIAGo, Spot (teleoperated): the bowl onto the tray", memory=True, children=[
+spawn = lobby.Spawn("kitchen, table, tray, bowl, GARMI, G1 and TIAGo", things)
+root = py_trees.composites.Sequence("GARMI (CRAM); G1, TIAGo (teleoperated): the bowl onto the tray", memory=True, children=[
     spawn,
     lobby.Cram(restart=True),  # (a fresh CRAM kernel: what earlier runs built goes)
     Ready("Ready"),
