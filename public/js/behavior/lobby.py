@@ -68,8 +68,8 @@ go; no quat: its orientation kept), set_gripper(robot, chain, amount) (0
 open, 1 closed); chain: a name, an index, or None for a robot with one.
 Joints directly: set_actuators(robot, {actuator: target}, ramp=0) (the IK
 off; ramp: reached linearly over that many s).
-CRAM (a kernel in a cramera Binder session, public/js/cram/): Cram(restart=False) (the
-link ready: RUNNING while the session starts; restart: its kernel restarted first), CramRun(name, code,
+CRAM (a kernel in a cramera Binder session, public/js/cram/): Cram(restart=False,
+on_ready=None) (the link ready: RUNNING while the session starts; restart: its kernel restarted first), CramRun(name, code,
 on_result=None) (a cell; its value in .result), cram_call(function, *args,
 **kwargs) (such a cell's code), cram_run(code) / cram_result(id) (a cell
 without a behaviour: None until it is done), cram_state(), cram_live_url() (the
@@ -551,11 +551,12 @@ class Cram(py_trees.behaviour.Behaviour):
   session: about a minute; loading CRAM in its kernel: some 12 s), FAILURE
   if it cannot. restart: the CRAM kernel restarted first (a fresh process:
   the worlds earlier runs built, and the memory they hold, go; CRAM loaded
-  again)."""
+  again). on_ready(state), if given, is called once it is ready (cram_state();
+  its return value False: FAILURE)."""
 
-  def __init__(self, name='CRAM', restart=False):
+  def __init__(self, name='CRAM', restart=False, on_ready=None):
     super().__init__(name)
-    self.restart = restart
+    self.restart, self.on_ready = restart, on_ready
 
   def initialise(self):
     self.restarts = cram_state().get('restarts', 0) if self.restart else None  # (done before this one's)
@@ -568,6 +569,8 @@ class Cram(py_trees.behaviour.Behaviour):
       return Status.RUNNING
     if s['phase'] == 'ready':
       self.feedback_message = s['url'] or ''
+      if self.on_ready is not None and self.on_ready(s) is False:
+        return Status.FAILURE
       return Status.SUCCESS
     self.feedback_message = s['error'] or s['message'] or s['phase']
     if s['phase'] == 'failed':

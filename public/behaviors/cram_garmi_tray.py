@@ -246,10 +246,13 @@ def saved(r):
 def world_built(r):
     v = r.get("value") or {}
     print(f"CRAM's world: {v.get('secs')} s; drawers {v.get('drawers')}; CRAM does not control {v.get('passive')}")
+
+
+def open_viewer(state):
+    """The session's cramera viewer (following CRAM's world live) in a popup, once per page."""
     url = lobby.cram_live_url()
-    if LIVE and v.get("live") and url:  # (the cramera viewer following CRAM's world live: ?live=; once per session)
-        if lobby.open_url(url, popup=True, once=True) is False:
-            print(f"the browser blocked the new tab (allow popups for this page): {url}")
+    if url and lobby.open_url(url, popup=True, once=True) is False:
+        print(f"the browser blocked the popup (allow popups for this page): {url}")
 
 
 class Ready(py_trees.behaviour.Behaviour):
@@ -631,7 +634,7 @@ steps = py_trees.composites.Selector("GARMI's steps, the recording saved", memor
 spawn = lobby.Spawn("kitchen, table, tray, bowl, GARMI, G1 and TIAGo", things)
 root = py_trees.composites.Sequence("GARMI (CRAM); G1, TIAGo (teleoperated): the bowl onto the tray", memory=True, children=[
     spawn,
-    lobby.Cram(restart=True),  # (a fresh CRAM kernel: what earlier runs built goes)
+    lobby.Cram(restart=True, on_ready=open_viewer),  # (a fresh CRAM kernel: what earlier runs built goes)
     Ready("Ready"),
     lobby.Wait(1.0),  # (the bowl and the tray settled)
     lobby.CramRun("CRAM's world", start_cell, on_result=world_built),
