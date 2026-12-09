@@ -191,6 +191,17 @@ export function loadPython(onProgress) {
         const owned = app.drive.owners(r);
         return pairs.filter(([a]) => owned.has(a)).length;  // (how many a controller keeps)
       },
+      // open_url(url, popup, width, height): an http(s) address in a new tab, or (popup) in
+      // a popup window of that size (px); false if the browser blocked it (a popup outside
+      // a click's moments)
+      open_url: (url, popup, width, height) => {
+        const u = new URL(String(url));
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') fail(`not an http(s) address: ${url}`);
+        const features = popup ? `popup,width=${Math.round(width)},height=${Math.round(height)}` : '';
+        const w = window.open(u.href, '_blank', features);  // (not 'noopener': it returns null even when it opens)
+        if (w) w.opener = null;
+        return !!w;
+      },
       // The CRAM link (cram/cram.js): cram_run(code) -> an id, cram_result(id)
       // -> null while it runs, then JSON {ok, value, stdout, error}.
       cram_start: (restart) => { cramLink().then((c) => (restart ? c.restart() : c.start())).catch(() => {}); },

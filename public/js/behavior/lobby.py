@@ -81,6 +81,7 @@ its "Ask before removing or resetting" is on); declined, the tree fails.
 import json
 import math
 import time as _clock  # (time() here is the simulated one)
+from urllib.parse import quote
 
 import py_trees
 from py_trees.common import Status
@@ -480,7 +481,14 @@ def cram_live_url():
   (lobby_cram's start, scene_start and garmi_start serve it), or None while
   there is no session."""
   url = (cram_state().get('url') or '').rstrip('/')
-  return f'{url}/cramera/?live=http://127.0.0.1:8765' if url else None
+  return f"{url}/cramera/?live={quote('http://127.0.0.1:8765', safe='')}" if url else None
+
+
+def open_url(url, popup=False, width=1280, height=800):
+  """Opens the http(s) address `url` in a new browser tab, or with `popup` in a
+  popup window (no tabs or toolbars) `width` x `height` px. Returns False if the
+  browser blocked it (a popup long after a click: allow popups for this page)."""
+  return bool(lobby_js.open_url(str(url), bool(popup), int(width), int(height)))
 
 
 def _live_note(value, name):

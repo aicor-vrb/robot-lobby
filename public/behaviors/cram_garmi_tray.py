@@ -246,6 +246,10 @@ def saved(r):
 def world_built(r):
     v = r.get("value") or {}
     print(f"CRAM's world: {v.get('secs')} s; drawers {v.get('drawers')}; CRAM does not control {v.get('passive')}")
+    url = lobby.cram_live_url()
+    if LIVE and v.get("live") and url:  # (the cramera viewer following CRAM's world live: ?live=)
+        if not lobby.open_url(url, popup=True):
+            print(f"the browser blocked the new tab (allow popups for this page): {url}")
 
 
 class Ready(py_trees.behaviour.Behaviour):
@@ -615,7 +619,7 @@ tasks = py_trees.composites.Sequence("GARMI's steps", memory=True, children=[
     open_drawer(),     # (GARMI opens the drawer)
     take_out("bowl"),  # (and takes the bowl out)
     onto_tray("bowl"),  # (and puts it on the tray the G1 holds)
-    # close_drawer(),     # (and shuts the drawer)
+    close_drawer(),     # (and shuts the drawer)
 ])
 # the recording saved after the last step, and also when a step fails for good (its tries used up: the tree
 # then fails, the recording saved first, as SAVE_AS_failed_<time>)
