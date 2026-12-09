@@ -55,7 +55,36 @@ from cramph.context import StatechartContext
 from cramph.statechart import Statechart
 
 import os
+import shutil
 ASSETS = os.environ.get("LOBBY_ASSETS", "/shared/mjcf_assets/")  # (the lobby's library; elsewhere: LOBBY_ASSETS)
+
+
+def _shared_cramera(home=os.path.expanduser("~/.cramera"), shared="/shared/.cramera"):
+    """~/.cramera (cramera's scenes, recordings) a link to `shared` on the hub's shared
+    volume, what it held merged into it (a file there already: left, no link)."""
+    if not os.path.isdir(os.path.dirname(shared)) or os.path.islink(home):
+        return
+    os.makedirs(shared, exist_ok=True)
+
+    def merge(src, dst):
+        for n in os.listdir(src):
+            s, d = os.path.join(src, n), os.path.join(dst, n)
+            if os.path.isdir(s) and not os.path.islink(s) and os.path.isdir(d):
+                merge(s, d)
+            elif not os.path.lexists(d):
+                shutil.move(s, d)
+        if not os.listdir(src):
+            os.rmdir(src)
+
+    if os.path.isdir(home):
+        merge(home, shared)
+        if os.path.exists(home):
+            print(f"~/.cramera not linked to {shared}: files in both")
+            return
+    os.symlink(shared, home)
+
+
+_shared_cramera()
 
 
 # SDT's MJCF parser has no capsules (the SO-ARM101's fixed jaw has one, 1 mm thick):
