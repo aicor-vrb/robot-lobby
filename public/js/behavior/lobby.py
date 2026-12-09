@@ -484,11 +484,13 @@ def cram_live_url():
   return f"{url}/cramera/?live={quote('http://127.0.0.1:8765', safe='')}" if url else None
 
 
-def open_url(url, popup=False, width=1280, height=800):
+def open_url(url, popup=False, width=1280, height=800, once=False):
   """Opens the http(s) address `url` in a new browser tab, or with `popup` in a
   popup window (no tabs or toolbars) `width` x `height` px. Returns False if the
-  browser blocked it (a popup long after a click: allow popups for this page)."""
-  return bool(lobby_js.open_url(str(url), bool(popup), int(width), int(height)))
+  browser blocked it (a popup long after a click: allow popups for this page);
+  with `once`, None if this page has opened `url` before (not again)."""
+  r = lobby_js.open_url(str(url), bool(popup), int(width), int(height), bool(once))
+  return None if r is None else bool(r)
 
 
 def _live_note(value, name):

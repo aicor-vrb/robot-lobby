@@ -247,8 +247,8 @@ def world_built(r):
     v = r.get("value") or {}
     print(f"CRAM's world: {v.get('secs')} s; drawers {v.get('drawers')}; CRAM does not control {v.get('passive')}")
     url = lobby.cram_live_url()
-    if LIVE and v.get("live") and url:  # (the cramera viewer following CRAM's world live: ?live=)
-        if not lobby.open_url(url, popup=True):
+    if LIVE and v.get("live") and url:  # (the cramera viewer following CRAM's world live: ?live=; once per session)
+        if lobby.open_url(url, popup=True, once=True) is False:
             print(f"the browser blocked the new tab (allow popups for this page): {url}")
 
 

@@ -39,6 +39,7 @@ export function loadPython(onProgress) {
       params?.destroy?.();
       return p;
     };
+    const openedUrls = new Set();  // (open_url's, for once)
     py.registerJsModule('lobby_js', {
       check: (type, params) => { leaf(type, plain(params)); },
       leaf: (type, params) => {
@@ -191,15 +192,16 @@ export function loadPython(onProgress) {
         const owned = app.drive.owners(r);
         return pairs.filter(([a]) => owned.has(a)).length;  // (how many a controller keeps)
       },
-      // open_url(url, popup, width, height): an http(s) address in a new tab, or (popup) in
-      // a popup window of that size (px); false if the browser blocked it (a popup outside
-      // a click's moments)
-      open_url: (url, popup, width, height) => {
+      // open_url(url, popup, width, height, once): an http(s) address in a new tab, or
+      // (popup) in a popup window of that size (px); false if the browser blocked it (a
+      // popup outside a click's moments); with once, null if this page opened it before
+      open_url: (url, popup, width, height, once) => {
         const u = new URL(String(url));
         if (u.protocol !== 'http:' && u.protocol !== 'https:') fail(`not an http(s) address: ${url}`);
+        if (once && openedUrls.has(u.href)) return null;
         const features = popup ? `popup,width=${Math.round(width)},height=${Math.round(height)}` : '';
         const w = window.open(u.href, '_blank', features);  // (not 'noopener': it returns null even when it opens)
-        if (w) w.opener = null;
+        if (w) { w.opener = null; openedUrls.add(u.href); }  // (a blocked one: tried again next time)
         return !!w;
       },
       // The CRAM link (cram/cram.js): cram_run(code) -> an id, cram_result(id)
